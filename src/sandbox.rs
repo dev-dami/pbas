@@ -5,6 +5,7 @@ use crate::policy::{fingerprint, Policy, Spec};
 use crate::proto::*;
 use crate::sys;
 use crate::wire;
+use crate::zygote;
 use std::ffi::{CString, OsStr};
 use std::fs;
 use std::io::{self, Read};
@@ -111,6 +112,10 @@ fn reap(pidfd: RawFd, nohang: bool) -> bool {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let flags = libc::WEXITED | if nohang { libc::WNOHANG } else { 0 };
     let r = unsafe { libc::waitid(libc::P_PIDFD, pidfd as libc::id_t, &mut info, flags) };
+    if r != 0 && !nohang && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
+        // Not our child (a zygote forked it): wait for the exit by pidfd.
+        sys::wait_readable(pidfd, 2000);
+    }
     // Done if reaped, or if it is not our child to reap (ECHILD).
     r == 0 && unsafe { info.si_pid() } != 0 || r != 0
 }
@@ -400,12 +405,20 @@ impl Inner {
         if spec.new_netns {
             flags |= libc::CLONE_NEWNET as u64;
         }
-        let mut pidfd: RawFd = -1;
-        let pid = unsafe { sys::clone3(flags, Some(cgroup_dir.as_raw_fd()), Some(&mut pidfd))? };
-        if pid == 0 {
-            init::run(&cfg);
-        }
-        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd) };
+        let req = zygote::encode(flags, uid, spec.landlock, &wd, cfg.hostname, &env);
+        let (pid, pidfd) = match zygote::spawn(&req, init_end.as_raw_fd(), cgroup_dir.as_raw_fd()) {
+            Some(r) => r?,
+            // No zygote in this process: fork init from here.
+            None => {
+                let mut pidfd: RawFd = -1;
+                let pid =
+                    unsafe { sys::clone3(flags, Some(cgroup_dir.as_raw_fd()), Some(&mut pidfd))? };
+                if pid == 0 {
+                    init::run(&cfg);
+                }
+                (pid, unsafe { OwnedFd::from_raw_fd(pidfd) })
+            }
+        };
         drop(init_end);
         // Wait for init to report in.
         let mut buf = [0u8; 16];

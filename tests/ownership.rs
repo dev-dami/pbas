@@ -362,3 +362,30 @@ fn pool_hands_out_fresh_sandboxes_fast() {
     assert_eq!(pool.stats().misses, 0);
     drop(pool); // every ready sandbox dies with the pool
 }
+
+#[test]
+fn init_comes_from_a_zygote_not_a_fork_of_the_owner() {
+    if !root() || std::env::var_os("PBAS_FORK_INIT").is_some() {
+        return;
+    }
+    let sb = Sandbox::<Strict>::new("zyg").unwrap();
+    let procs = std::fs::read_to_string(sb.cgroup().join("cgroup.procs")).unwrap();
+    let init: u32 = procs.lines().next().unwrap().parse().unwrap();
+    let stat = std::fs::read_to_string(format!("/proc/{init}/stat")).unwrap();
+    let ppid: u32 = stat
+        .rsplit(')')
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(
+        ppid,
+        std::process::id(),
+        "init should not be our direct fork"
+    );
+    let comm = std::fs::read_to_string(format!("/proc/{ppid}/comm")).unwrap();
+    assert_eq!(comm.trim(), "pbas-zygote");
+}

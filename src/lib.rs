@@ -128,6 +128,7 @@ mod proto;
 mod sandbox;
 mod sys;
 mod wire;
+mod zygote;
 
 pub use loan::{Borrow, Exclusive, Lent, Mode, Shared};
 pub use policy::{

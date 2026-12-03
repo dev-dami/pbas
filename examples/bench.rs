@@ -209,6 +209,8 @@ fn main() {
     }
     if have("unshare") {
         let cmd = format!("{UNSHARE} true");
+        // Killed by pid at the end of the run; it never needs a wait().
+        #[allow(clippy::zombie_processes)]
         let c = Command::new("sh")
             .args(["-c", &format!("exec {UNSHARE} sleep 999")])
             .stdout(Stdio::null())
@@ -301,6 +303,31 @@ fn main() {
     for c in &cleanup {
         sh(c);
     }
+
+    // Time to a ready sandbox, with nothing run in it.
+    eprintln!("time to a ready sandbox…");
+    let ready_new = {
+        let mut v = Vec::new();
+        for _ in 0..n_cold {
+            let t = Instant::now();
+            let sb = Sandbox::<Strict>::new("ready").unwrap();
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+            drop(sb);
+        }
+        dist(v)
+    };
+    let ready_pool = {
+        let pool = Pool::<Strict>::new("ready", 8).unwrap();
+        let mut v = Vec::new();
+        for _ in 0..n_cold {
+            pool.wait_full(Duration::from_secs(5));
+            let t = Instant::now();
+            let sb = pool.alloc().unwrap();
+            v.push(t.elapsed().as_secs_f64() * 1000.0);
+            pool.free(sb);
+        }
+        dist(v)
+    };
 
     let mut rows = Vec::new();
     for (name, isolation, cold, warm) in lat {
@@ -433,6 +460,14 @@ fn main() {
             r.owner_kill.clone().unwrap_or("n/a".into()),
         );
     }
+    let _ = writeln!(
+        md,
+        "\nTime to a ready sandbox (nothing run): `Sandbox::new` {:.2} ms p50 ({:.2} p95); `Pool::alloc` {:.1} µs p50 ({:.1} p95).",
+        ready_new.p50,
+        ready_new.p95,
+        ready_pool.p50 * 1000.0,
+        ready_pool.p95 * 1000.0
+    );
     let _ = writeln!(md, "\nIsolation each contender had:\n");
     for r in &rows {
         let _ = writeln!(md, "- **{}**: {}", r.name, r.isolation);

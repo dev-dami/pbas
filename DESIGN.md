@@ -128,6 +128,14 @@ Spawning inside a sandbox is vfork-style: init clones commands with
 copied. That matters because init is a fork of the owner and carries its
 address space.
 
+Tried and rejected: starting init as a fresh exec (clone with
+`CLONE_VM | CLONE_VFORK` into the namespaces, then re-exec the owner's
+binary, caught by an `.init_array` hook) so init would not carry the
+owner's address space. On kernel 6.8 it made `Sandbox::new` slower, 13-16
+ms p50 against 3-5 ms for the fork path, A/B on the same host, with no gain
+on drop. The fork path stays. It may be worth revisiting for very large
+owners.
+
 ## 7. Threat model, v0.1
 
 Inside: an untrusted command running in the sandbox under its own uid from
