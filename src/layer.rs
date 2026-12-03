@@ -49,7 +49,13 @@ pub(crate) fn dir_of(work_root: &Path, id: &str) -> PathBuf {
 
 /// Build the detached overlay for sandbox `id` (uid `uid`) over `base`.
 /// Returns the mount fd to give init.
-pub(crate) fn build(work_root: &Path, id: &str, uid: u32, base: &Path) -> io::Result<OwnedFd> {
+pub(crate) fn build(
+    work_root: &Path,
+    id: &str,
+    uid: u32,
+    base: &Path,
+    seed: Option<(&Path, u32)>,
+) -> io::Result<OwnedFd> {
     let meta = fs::metadata(base)?;
     if !meta.is_dir() {
         return Err(io::Error::new(
@@ -71,6 +77,11 @@ pub(crate) fn build(work_root: &Path, id: &str, uid: u32, base: &Path) -> io::Re
         .create(&upper)?;
     fs::DirBuilder::new().mode(0o700).create(&work)?;
     chown_nofollow(&upper, uid)?;
+    // A fork starts from another sandbox's changes: copy its upper layer,
+    // which holds only diffs, with the overlay's xattrs and whiteouts.
+    if let Some((from, from_uid)) = seed {
+        copy_layer(from, &upper, from_uid, uid)?;
+    }
 
     // The base, idmapped so its owner appears as the sandbox's uid.
     let ns = idmap_userns(meta.uid(), meta.gid(), uid)?;
@@ -190,6 +201,85 @@ fn fs_log(fd: RawFd) -> String {
         out.push_str(String::from_utf8_lossy(&buf[..n as usize]).trim());
     }
     out
+}
+
+/// Copy an upper layer: dirs, files, symlinks, whiteouts, with modes, times
+/// and every xattr (overlay's own included). Files owned by `from_uid`
+/// become `to_uid`'s.
+fn copy_layer(from: &Path, to: &Path, from_uid: u32, to_uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    copy_xattrs(from, to)?;
+    for e in fs::read_dir(from)? {
+        let e = e?;
+        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let m = fs::symlink_metadata(&src)?;
+        let ft = m.file_type();
+        if ft.is_dir() {
+            fs::DirBuilder::new().mode(m.mode() & 0o7777).create(&dst)?;
+            copy_layer(&src, &dst, from_uid, to_uid)?;
+        } else if ft.is_symlink() {
+            std::os::unix::fs::symlink(fs::read_link(&src)?, &dst)?;
+            copy_xattrs(&src, &dst)?;
+        } else if ft.is_char_device() && m.rdev() == 0 {
+            let c = cstr(&dst)?;
+            sys::cvt(unsafe { libc::mknod(c.as_ptr(), libc::S_IFCHR | 0o000, 0) })?;
+        } else if ft.is_file() {
+            fs::copy(&src, &dst)?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
+            copy_xattrs(&src, &dst)?;
+        } else {
+            continue;
+        }
+        let owner = |id: u32| if id == from_uid { to_uid } else { id };
+        let c = cstr(&dst)?;
+        unsafe { libc::lchown(c.as_ptr(), owner(m.uid()), owner(m.gid())) };
+        let times = [
+            libc::timespec {
+                tv_sec: m.atime(),
+                tv_nsec: m.atime_nsec(),
+            },
+            libc::timespec {
+                tv_sec: m.mtime(),
+                tv_nsec: m.mtime_nsec(),
+            },
+        ];
+        unsafe {
+            libc::utimensat(
+                libc::AT_FDCWD,
+                c.as_ptr(),
+                times.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+    }
+    Ok(())
+}
+
+fn copy_xattrs(from: &Path, to: &Path) -> io::Result<()> {
+    let (f, t) = (cstr(from)?, cstr(to)?);
+    let mut names = vec![0u8; 4096];
+    let n = unsafe { libc::llistxattr(f.as_ptr(), names.as_mut_ptr() as *mut _, names.len()) };
+    if n <= 0 {
+        return Ok(());
+    }
+    for name in names[..n as usize]
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+    {
+        let name = CString::new(name)?;
+        if let Some(v) = xattr(from, &name) {
+            unsafe {
+                libc::lsetxattr(
+                    t.as_ptr(),
+                    name.as_ptr(),
+                    v.as_ptr() as *const _,
+                    v.len(),
+                    0,
+                )
+            };
+        }
+    }
+    Ok(())
 }
 
 fn fsconfig(fd: RawFd, cmd: u32, key: &str, value: Option<&str>) -> io::Result<()> {

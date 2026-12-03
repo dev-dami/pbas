@@ -182,6 +182,21 @@ impl<P: Policy> Workspace<P> {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Start a new workspace from this one's current state: same base, a
+    /// copy of this one's changes (only the diffs are copied), its own
+    /// sandbox and uid. Spin one repo into many agents, each picking up
+    /// where another left off. Copy a quiet workspace: files being written
+    /// while it forks may arrive half-written.
+    pub fn fork(&self, name: &str) -> io::Result<Workspace<P>> {
+        let upper = self.upper();
+        let sb = Sandbox::over_seeded(name, &self.base, (&upper, self.sb.uid()))?;
+        Ok(Workspace {
+            sb,
+            base: self.base.clone(),
+            head: self.head.clone(),
+        })
+    }
+
     /// The sandbox, for everything else.
     pub fn into_sandbox(self) -> Sandbox<P> {
         self.sb

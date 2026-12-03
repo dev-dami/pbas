@@ -167,3 +167,35 @@ fn the_layer_is_removed_with_the_sandbox() {
     assert!(!layer.exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn a_fork_starts_from_the_parents_changes_and_then_diverges() {
+    if !root() {
+        return;
+    }
+    let base = repo("fork");
+    let mut a = Workspace::<Strict>::open("fa", &base).unwrap();
+    sh(
+        &mut a,
+        "echo parent >> README.md && echo p > P.txt && rm src/deep/gone.txt && chmod +x big.bin",
+    );
+    let mut b = a.fork("fb").unwrap();
+    assert_ne!(a.uid(), b.uid());
+    assert_eq!(sh(&mut b, "cat README.md P.txt"), "hello\nparent\np");
+    assert_eq!(sh(&mut b, "test -e src/deep/gone.txt || echo gone"), "gone");
+    assert_eq!(sh(&mut b, "test -x big.bin && echo x"), "x");
+    // The fork can write what it inherited, and the two diverge.
+    sh(&mut b, "echo child >> README.md");
+    assert_eq!(sh(&mut a, "cat README.md"), "hello\nparent");
+    assert_eq!(sh(&mut b, "tail -1 README.md"), "child");
+    // git in the fork agrees with the files.
+    assert_eq!(
+        sh(&mut b, "git status --porcelain | sort | tr '\\n' ' '"),
+        " D src/deep/gone.txt  M README.md  M big.bin ?? P.txt "
+    );
+    let c = b.commit("from the fork").unwrap().unwrap();
+    assert_eq!(b.merge_into("agent/fork").unwrap(), c);
+    assert!(b.layer_bytes().unwrap() < 4 << 20);
+    drop((a, b));
+    let _ = std::fs::remove_dir_all(&base);
+}

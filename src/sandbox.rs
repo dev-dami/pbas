@@ -331,6 +331,16 @@ impl Inner {
 
     /// Like `create`, with the workdir a copy-on-write view of `base`.
     pub(crate) fn create_on(name: &str, spec: &Spec, base: Option<&Path>) -> io::Result<Inner> {
+        Self::create_seeded(name, spec, base, None)
+    }
+
+    /// Like `create_on`, starting from a copy of another sandbox's layer.
+    pub(crate) fn create_seeded(
+        name: &str,
+        spec: &Spec,
+        base: Option<&Path>,
+        seed: Option<(&Path, u32)>,
+    ) -> io::Result<Inner> {
         reap_moved();
         let id = new_id(name)?;
         let (cgroup, cgroup_dir) = make_cgroup(&id, spec)?;
@@ -365,7 +375,7 @@ impl Inner {
             return Err(fail(e, &cgroup, &workdir));
         }
         let mount = match base
-            .map(|b| layer::build(&work_root(), &id, uid, b))
+            .map(|b| layer::build(&work_root(), &id, uid, b, seed))
             .transpose()
         {
             Ok(m) => m,
@@ -583,6 +593,13 @@ impl<P: Policy> Sandbox<P> {
     /// Many sandboxes over one base share it on disk. See [`Workspace`].
     ///
     /// [`Workspace`]: crate::Workspace
+    pub(crate) fn over_seeded(name: &str, base: &Path, seed: (&Path, u32)) -> io::Result<Self> {
+        Ok(Sandbox {
+            inner: Inner::create_seeded(name, &Spec::of::<P>(), Some(base), Some(seed))?,
+            _p: PhantomData,
+        })
+    }
+
     pub fn over(name: &str, base: &Path) -> io::Result<Self> {
         Ok(Sandbox {
             inner: Inner::create_on(name, &Spec::of::<P>(), Some(base))?,
