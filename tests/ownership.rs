@@ -82,10 +82,17 @@ fn landlock_confines_writes_to_workdir() {
         return;
     }
     let mut sb = Sandbox::<Strict>::new("fs").unwrap();
+    // /tmp is the sandbox's own tmpfs: a write there never reaches the host.
     let stray = format!("/tmp/pbas-stray-{}", sb.id());
-    let out = sb.run(&["sh", "-c", &format!("echo x > {stray}")]).unwrap();
-    assert!(!out.success());
+    let _ = sb.run(&["sh", "-c", &format!("echo x > {stray}")]).unwrap();
     assert!(!Path::new(&stray).exists());
+    // Outside the workdir and /tmp, writes are refused.
+    for dir in ["/etc", "/usr", "/", "/var/lib"] {
+        let out = sb
+            .run(&["sh", "-c", &format!("echo x > {dir}/pbas-stray")])
+            .unwrap();
+        assert!(!out.success(), "write to {dir} must fail");
+    }
     assert_eq!(sh(&mut sb, "echo kept > notes && cat notes"), "kept");
     assert_eq!(
         std::fs::read_to_string(sb.workdir().join("notes")).unwrap(),

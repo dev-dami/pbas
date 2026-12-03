@@ -24,6 +24,10 @@ pub struct InitCfg<'a> {
     pub uid: u32,
     pub workdir: &'a CStr,
     pub landlock: bool,
+    /// Pivot into a private root filesystem (see `rootfs`).
+    pub rootfs: bool,
+    /// Flags for `seccomp::install`.
+    pub seccomp: u8,
     /// NULL-terminated `KEY=VALUE` pointers for commands.
     pub envp: &'a [*const libc::c_char],
     pub hostname: &'a [u8],
@@ -167,13 +171,15 @@ pub fn run(cfg: &InitCfg) -> ! {
             fail(1);
         }
         let pf = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
-        if libc::mount(
-            c"proc".as_ptr(),
-            c"/proc".as_ptr(),
-            c"proc".as_ptr(),
-            pf,
-            ptr::null(),
-        ) != 0
+        // With a private root, /proc is mounted in the new root instead.
+        if !cfg.rootfs
+            && libc::mount(
+                c"proc".as_ptr(),
+                c"/proc".as_ptr(),
+                c"proc".as_ptr(),
+                pf,
+                ptr::null(),
+            ) != 0
         {
             fail(2);
         }
@@ -196,8 +202,14 @@ pub fn run(cfg: &InitCfg) -> ! {
             libc::close(MOUNT);
         }
 
+        // The private root: after the overlay, so the root carries it, and
+        // before Landlock, so the rules name paths in the new root.
+        if cfg.rootfs && !crate::rootfs::enter(cfg.workdir) {
+            fail(6);
+        }
+
         let ruleset = if cfg.landlock {
-            match crate::landlock::ruleset(cfg.workdir) {
+            match crate::landlock::ruleset(cfg.workdir, cfg.rootfs) {
                 Some(fd) => fd,
                 None => fail(3),
             }
@@ -556,7 +568,7 @@ extern "C" fn child(arg: *mut libc::c_void) -> libc::c_int {
             libc::_exit(126);
         }
         // Last: from here on, the filter applies to every syscall.
-        if crate::seccomp::install() != 0 {
+        if crate::seccomp::install(cfg.seccomp) != 0 {
             libc::_exit(126);
         }
         libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);

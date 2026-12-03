@@ -10,6 +10,7 @@ const USAGE: &str = "usage:
   pbas run [--net] -- <command>...   run one command in a fresh sandbox
   pbas gc                            remove cgroups left by killed owners
   pbas hold                          (tests) own a sandbox, print its cgroup, wait
+  pbas hold-fork [drop]              (tests) own a sandbox, fork without exec, wait
   pbas recv <socket>                 (tests) receive a moved sandbox and use it";
 
 fn run<P: Policy>(argv: &[String]) -> io::Result<i32> {
@@ -41,6 +42,7 @@ fn main() {
             0
         }),
         Some("hold") => hold(),
+        Some("hold-fork") => hold_fork(args.get(1).map(String::as_str) == Some("drop")),
         Some("recv") if args.len() == 2 => recv(&args[1]),
         _ => {
             eprintln!("{USAGE}");
@@ -62,6 +64,43 @@ fn hold() -> io::Result<i32> {
     let mut sb = Sandbox::<Strict>::new("hold")?;
     sb.run(&["sh", "-c", "sleep 1000 >/dev/null 2>&1 &"])?;
     println!("{}", sb.cgroup().display());
+    io::stdout().flush()?;
+    loop {
+        std::thread::park();
+    }
+}
+
+/// Own a sandbox, then fork without exec, so the child has a copy of
+/// everything, the owner channel included. Without `drop`, the child just
+/// waits and this prints "<cgroup> <child pid>"; the tests SIGKILL this
+/// process and expect the sandbox to die anyway. With `drop`, the child
+/// drops its copy of the sandbox and exits, and this prints "<cgroup>
+/// <status of a command run afterwards>": the copy must not have torn the
+/// sandbox down.
+fn hold_fork(drop_in_child: bool) -> io::Result<i32> {
+    let mut sb = Sandbox::<Strict>::new("holdfork")?;
+    sb.run(&["sh", "-c", "sleep 1000 >/dev/null 2>&1 &"])?;
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        if drop_in_child {
+            drop(sb);
+            unsafe { libc::_exit(0) }
+        }
+        loop {
+            unsafe { libc::pause() };
+        }
+    }
+    if drop_in_child {
+        let mut st = 0;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+        let status = sb.run(&["true"]).map(|o| o.status).unwrap_or(-1);
+        println!("{} {status}", sb.cgroup().display());
+    } else {
+        println!("{} {pid}", sb.cgroup().display());
+    }
     io::stdout().flush()?;
     loop {
         std::thread::park();

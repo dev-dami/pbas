@@ -46,12 +46,17 @@ pub trait FsMode: sealed::Sealed + 'static {
     const NAME: &'static str;
     /// Whether a Landlock ruleset confines writes to the sandbox workdir.
     const LANDLOCK: bool;
+    /// Whether the sandbox gets a private root filesystem (`pivot_root`
+    /// into a minimal read-only view of the host's system directories).
+    const PRIVATE_ROOT: bool;
 }
 
-/// Landlock: the host filesystem is read and execute only; writes go to the
-/// sandbox's own workdir (and `/dev/null`).
+/// A private root filesystem (the host's `/usr`, `/bin`, `/lib*` and a few
+/// `/etc` files, read-only; nothing else of the host) and Landlock: writes
+/// go to the sandbox's own workdir, `/tmp` and `/dev/shm` (and `/dev/null`).
 pub enum WorkdirOnly {}
-/// No Landlock ruleset. File access is limited by the sandbox uid alone.
+/// The host's filesystem, no Landlock ruleset. File access is limited by the
+/// sandbox uid alone.
 pub enum HostFs {}
 
 impl sealed::Sealed for WorkdirOnly {}
@@ -59,10 +64,12 @@ impl sealed::Sealed for HostFs {}
 impl FsMode for WorkdirOnly {
     const NAME: &'static str = "workdir";
     const LANDLOCK: bool = true;
+    const PRIVATE_ROOT: bool = true;
 }
 impl FsMode for HostFs {
     const NAME: &'static str = "hostfs";
     const LANDLOCK: bool = false;
+    const PRIVATE_ROOT: bool = false;
 }
 
 /// How a sandbox is built. Every sandbox, whatever its policy, gets its own
@@ -101,6 +108,11 @@ pub trait Policy: Send + Sync + 'static {
     /// sandbox its own uid from a reserved range, so sandboxes can't read
     /// each other's files. A fixed uid is shared by every sandbox using it.
     const UID: u32 = 0;
+    /// The seccomp filter commands run under. The default allow-list
+    /// covers the shell, Python, Node and the tools pbas is tested with;
+    /// pick a [`Runtime`](crate::Runtime) to cut it further, or
+    /// [`Profile::DenyList`](crate::Profile::DenyList) for v0.1's filter.
+    const SECCOMP: crate::Profile = crate::Profile::AllowList(crate::Runtime::Any);
 }
 
 /// The string two processes compare before a sandbox changes hands: the
@@ -116,10 +128,12 @@ pub(crate) struct Spec {
     pub name: String,
     pub new_netns: bool,
     pub landlock: bool,
+    pub rootfs: bool,
     pub memory_max: u64,
     pub pids_max: u32,
     pub cpu_max: f64,
     pub uid: u32,
+    pub seccomp: crate::Profile,
 }
 
 impl Spec {
@@ -128,16 +142,18 @@ impl Spec {
             name: P::NAME.to_string(),
             new_netns: <P::Net as NetMode>::NEW_NETNS,
             landlock: <P::Fs as FsMode>::LANDLOCK,
+            rootfs: <P::Fs as FsMode>::PRIVATE_ROOT,
             memory_max: P::MEMORY_MAX,
             pids_max: P::PIDS_MAX,
             cpu_max: P::CPU_MAX,
             uid: P::UID,
+            seccomp: P::SECCOMP,
         }
     }
 
     pub fn fingerprint(&self) -> String {
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
             self.name,
             if self.new_netns {
                 NoNet::NAME
@@ -152,7 +168,8 @@ impl Spec {
             self.memory_max,
             self.pids_max,
             self.cpu_max,
-            self.uid
+            self.uid,
+            self.seccomp.id()
         )
     }
 }
@@ -164,8 +181,9 @@ impl Spec {
 pub trait Offline: Policy<Net = NoNet> {}
 impl<P: Policy<Net = NoNet>> Offline for P {}
 
-/// The sandbox can't change the host filesystem: Landlock limits writes to
-/// its workdir.
+/// The sandbox can't change the host filesystem and sees only a minimal,
+/// read-only view of it: a private root, and Landlock limits writes to its
+/// workdir and its own `/tmp`.
 ///
 /// Holds exactly for policies with `Fs = WorkdirOnly`.
 pub trait ReadOnlyHost: Policy<Fs = WorkdirOnly> {}

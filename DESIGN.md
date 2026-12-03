@@ -22,8 +22,14 @@ that end.
   notices. The sender stays the init's parent and reaps it later
   (`MOVED`).
 - **Not `Clone`.** Two owners would mean two copies of the end. The end is
-  `CLOEXEC`, so `exec` drops it. `fork` without `exec` would copy it; that
-  is the one way to alias a sandbox, like `unsafe` in Rust.
+  `CLOEXEC`, so `exec` drops it. `fork` without `exec` would copy it, so
+  every owner end is recorded in a lock-free fd bitmap (`src/forksafe.rs`)
+  and a `pthread_atfork` child handler `dup3`s `/dev/null` over each one:
+  the child's fd number stays valid but no longer references the socket.
+  `Inner` also records its owner pid, and a copy in any other pid never
+  tears down. A raw `clone` skips glibc's handlers; such a child can't tear
+  the sandbox down, but its copy keeps the sandbox alive until it exits or
+  execs.
 
 `PR_SET_PDEATHSIG` is not used: it ties the sandbox to the thread that
 created it, and would kill a sandbox that was moved.
@@ -50,8 +56,28 @@ loan. A borrower can't stall pid 1, so it can't stall the owner either.
 
 Startup: pin the owner channel at fd 3 and the cgroup dir at fd 4, put
 `/dev/null` on 0 to 2, `close_range` the rest (including every fd the parent
-had open), make mounts private, mount `/proc`, set the hostname, build the
-Landlock ruleset, block SIGCHLD into a signalfd, and send `READY`. Then it
+had open), make mounts private, mount `/proc` (or, with a private root,
+build the root and `pivot_root` into it; see below), set the hostname,
+build the Landlock ruleset, block SIGCHLD into a signalfd, and send
+`READY`.
+
+**The private root** (`src/rootfs.rs`, `WorkdirOnly` only). After any
+workspace overlay is on the workdir, init clones the workdir with
+`open_tree(OPEN_TREE_CLONE | AT_RECURSIVE)`, mounts a tmpfs on `/tmp` as
+the staging root and `chdir`s into it, then fills it with relative paths:
+`/usr`, `/bin`, `/sbin`, `/lib*` as recursive binds made read-only,
+nosuid and nodev with `mount_setattr(AT_RECURSIVE)` (symlinks such as
+usrmerge's are copied as symlinks); an allow-list of `/etc` entries, each
+bound over an empty file or directory (symlinks followed, so
+`resolv.conf` binds the real file); the five device nodes, bound and left
+writable (a read-only mount doesn't stop device writes anyway); private
+tmpfs mounts on `tmp` and `dev/shm`; a fresh `proc`; and the workdir clone
+attached at its host path, so `HOME`, `TMPDIR`, `chdir` and the Landlock
+rules keep naming it. `pivot_root(".", ".")` then `umount2(".",
+MNT_DETACH)` drops the old root, and the root is remounted read-only. All
+paths are static or built in a static buffer, so init still doesn't
+allocate. Landlock then grants writes in the workdir, `/tmp` and
+`/dev/shm`. Then it
 loops on `poll` over the signalfd and up to 16 channels.
 
 Each command is a raw `clone3` child of init that dups its stdio, resets the
@@ -238,7 +264,7 @@ policy fingerprint as for a sandbox and that the slot's cgroup exists.
 Lending an isolate is left out: a loan must end, and the guest's pipes,
 once handed over, can't be revoked without a proxy that owns them.
 
-## 7. Threat model, v0.1
+## 7. Threat model
 
 Inside: an untrusted command running in the sandbox under its own uid from
 a reserved range (`0x60000000` + up to 2^20). Workdirs are mode 700 and
@@ -248,29 +274,90 @@ anyone else can write to it).
 - It can't signal or ptrace init (pid 1 ignores signals it has no handler
   for, and init is root).
 - It can't leave its cgroup (cgroupfs is root-owned) or exceed its limits.
-- Under `WorkdirOnly` it can't write outside its workdir, including world
-  writable `/tmp`.
+- Under `WorkdirOnly` it can't write outside its workdir and its own
+  private `/tmp` and `/dev/shm` tmpfs mounts (charged to its cgroup); the
+  host's world-writable `/tmp` is not even visible.
 - Under `NoNet` it has no interfaces besides a down `lo`.
 - It can read other sandboxes' files only if a policy sets a shared fixed
   `UID`.
-- It can read what is world-readable on the host; a private rootfs will
-  hide that (next). It can't open new Unix sockets, since seccomp refuses
-  `socket(AF_UNIX)`, so it can't reach host sockets.
+- Under `WorkdirOnly` it sees a private root: the host's `/usr`, `/bin`,
+  `/sbin`, `/lib*` and an `/etc` allow-list, read-only, and nothing else of
+  the host. It can read what is world-readable in those. Under `HostFs` it
+  can read what is world-readable anywhere on the host.
+- It can open new Unix sockets only where no host socket is reachable: a
+  private root (no host socket files; `/usr` and the `/etc` allow-list are
+  assumed to hold none, true of the hosts tested), its own network
+  namespace (no host abstract sockets) and no workspace overlay (its lower
+  layer is an arbitrary host directory). Elsewhere seccomp refuses
+  `socket(AF_UNIX)`.
 - It can't make namespaces or use io_uring, bpf, ptrace and the other
-  calls the seccomp filter refuses. That shrinks the kernel interface a
-  guest can attack.
+  calls the seccomp filter refuses, and by default it can make only the
+  calls on the allow-list (`Profile::AllowList`); anything else gets
+  ENOSYS. That shrinks the kernel interface a guest can attack.
+- A fork of the owner that doesn't exec can't keep a sandbox alive or tear
+  it down (section 1).
 - A kernel bug can break all of this; run inside a VM for hostile code.
+
+### Seccomp profiles
+
+`Policy::SECCOMP` picks the filter. Every profile starts the same way:
+native ABI only (others are killed), x32 numbers killed, the deny-list
+with EPERM, `clone3` with ENOSYS, the `socket` family checks and the
+`clone` flag check. `Profile::DenyList` then allows everything else.
+`Profile::AllowList(runtime)` instead walks a list of allowed numbers and
+returns ENOSYS at the end, which libcs and runtimes read as "this kernel
+lacks it" and fall back from. The lists (`CORE` for a shell with
+coreutils and git, plus `RUNTIME` for Python, plus a few calls for Node,
+plus extras for `Any`) come from `strace -f` of each runtime's workload.
+All ten filters (five profiles, with and without `AF_UNIX`) are built at
+compile time, so installing one in init's child allocates nothing. The
+kernel's action cache records which calls are always allowed, so the walk
+costs once per call number, not per call; attaching the longest filter
+costs about 0.5 ms on the first `run`.
 
 ## 8. Next
 
-1. **Rootfs**: `pivot_root` into a Pelican image (an `Fs` axis value).
-2. **Allow-list seccomp** per runtime (Python, Node, a static binary), on top
-   of today's deny-list.
-3. **Rootless**: user namespaces and a delegated cgroup subtree.
+1. **Rootless mode** (designed, not built). Without root, the owner can't
+   make cgroups, set uids or mount. The plan:
+   - *Namespaces.* The zygote (or the owner, when there is none) makes a
+     user namespace first, with `CLONE_NEWUSER` alongside the others, and
+     the owner writes its maps: the owner's uid to 0 inside, and the
+     sandbox uid range from `/etc/subuid` through `newuidmap` (setuid,
+     run once per sandbox, or once per zygote with one large range carved
+     up per sandbox). Init is root inside its own user namespace only, so
+     `pivot_root`, binds, tmpfs and `/proc` work as now. A fresh `/proc`
+     needs a fully visible `/proc` in the parent mount namespace, which
+     an unprivileged host has.
+   - *Cgroups.* A delegated subtree: systemd's `Delegate=yes` on the
+     owner's unit, or `systemd-run --user --scope -p Delegate=yes` once.
+     The owner creates sandbox cgroups under it; `CLONE_INTO_CGROUP`,
+     `cgroup.kill` and `cgroup.freeze` all work in a delegated subtree.
+     Memory, pids and CPU controllers must be enabled in it.
+   - *Workspaces.* Idmapped mounts need `CAP_SYS_ADMIN` in the user
+     namespace that owns the mount, so the overlay is built inside the
+     sandbox's user namespace (kernel 5.11+ allows unprivileged overlayfs
+     there) instead of by the owner.
+   - *What weakens.* The guest's uid is 0 inside its user namespace, so
+     seccomp's refusal of new namespaces matters more (it stays), and
+     Landlock and the allow-list are the main filesystem and kernel
+     limits. Per-sandbox uids need the subuid range; without one, all
+     sandboxes share one uid.
+   - *Test plan.* Run the ownership, worker and hardening suites as an
+     unprivileged user with a delegated cgroup; skip workspaces until the
+     overlay moves inside.
+2. **Template mount namespace.** The private root costs about 4.5 ms per
+   create, mostly binds and detaching the copied host tree. The zygote
+   could build the root once in a mount namespace of its own; each init
+   would then `CLONE_NEWNS` from it (about 15 mounts to copy), mount its
+   own `/proc`, `/tmp` and `/dev/shm`, and `move_mount` a detached clone
+   of its workdir that the owner sends, as workspaces already do.
+3. **Pelican images** as the root: an `Fs` axis value that binds an image
+   instead of the host's `/usr`.
 4. **Lend an isolate**: a stdio proxy in the owner, so a borrower's access
    to the guest can be revoked like any loan.
 5. **`fork()`**: an explicit deep copy of workdir and state, pbas's `Clone`.
 
 Done since v0.1 began: the C ABI and Zig binding, the pool, the zygote,
-the seccomp deny-list, workers, and isolates (freeze and thaw, pools,
-tenants, moves).
+the seccomp deny-list, workers, isolates (freeze and thaw, pools,
+tenants, moves), the private root, the `AF_UNIX` gate, allow-list
+seccomp profiles, and fork-safe owner channels.

@@ -1,6 +1,7 @@
 //! The owned sandbox.
 
 use crate::init::{self, InitCfg};
+use crate::forksafe;
 use crate::layer;
 use crate::policy::{fingerprint, Policy, Spec};
 use crate::proto::*;
@@ -65,17 +66,31 @@ pub(crate) struct Inner {
     pub(crate) uid: u32,
     /// False once ownership left this process.
     pub(crate) armed: bool,
+    /// The process that owns it. A copy made by `fork` without `exec`
+    /// lives in another pid and never tears the sandbox down.
+    pub(crate) pid: libc::pid_t,
+}
+
+impl Inner {
+    /// Whether this process is the owner, not a forked copy of it.
+    pub(crate) fn here(&self) -> bool {
+        self.pid == unsafe { libc::getpid() }
+    }
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
-        if !self.armed {
+        if !self.armed || !self.here() {
             return;
         }
         reap_moved();
         // 1. Close the owner channel: init sees EOF and exits, and the
         //    kernel kills every process in its pid namespace.
-        drop(self.ctl.get_mut().map(|c| c.take()).unwrap_or(None));
+        let ctl = self.ctl.get_mut().map(|c| c.take()).unwrap_or(None);
+        if let Some(c) = &ctl {
+            forksafe::unregister(c.as_raw_fd());
+        }
+        drop(ctl);
         // 2. Belt and braces: kill the whole cgroup.
         let _ = fs::write(self.cgroup.join("cgroup.kill"), "1");
         // 3. Reap init if it is our child, then free the cgroup and workdir.
@@ -392,6 +407,7 @@ impl Inner {
         drop(mount);
         match started {
             Ok((ctl, pidfd, pid)) => {
+                forksafe::register(ctl.as_raw_fd());
                 let inner = Inner {
                     id,
                     tag: spec.fingerprint(),
@@ -402,6 +418,7 @@ impl Inner {
                     workdir,
                     uid,
                     armed: true,
+                    pid: unsafe { libc::getpid() },
                 };
                 inner.verify(pid, spec)?;
                 Ok(inner)
@@ -440,12 +457,23 @@ impl Inner {
         .collect();
         let mut envp: Vec<*const libc::c_char> = env.iter().map(|c| c.as_ptr()).collect();
         envp.push(std::ptr::null());
+        // New Unix sockets only where no host socket can be reached: no
+        // host files (private root, and no workspace, whose lower layer is
+        // a host directory) and no host abstract sockets (own netns).
+        let unix = if spec.rootfs && spec.new_netns && mount.is_none() {
+            crate::seccomp::ALLOW_UNIX
+        } else {
+            0
+        };
+        let seccomp = spec.seccomp.id() | unix;
         let cfg = InitCfg {
             ctl: init_end.as_raw_fd(),
             cgroup: cgroup_dir.as_raw_fd(),
             uid,
             workdir: &wd,
             landlock: spec.landlock,
+            rootfs: spec.rootfs,
+            seccomp,
             envp: &envp,
             hostname: b"pbas",
             mount: mount.unwrap_or(-1),
@@ -456,7 +484,7 @@ impl Inner {
         if spec.new_netns {
             flags |= libc::CLONE_NEWNET as u64;
         }
-        let req = zygote::encode(flags, uid, spec.landlock, &wd, cfg.hostname, &env);
+        let req = zygote::encode(flags, &cfg, &env);
         let (pid, pidfd) =
             match zygote::spawn(&req, init_end.as_raw_fd(), cgroup_dir.as_raw_fd(), mount) {
                 Some(r) => r?,
@@ -506,6 +534,7 @@ impl Inner {
             "Landlock ruleset",
             "signalfd",
             "workspace mount",
+            "private root",
         ]
         .get(stage as usize)
         .copied()
@@ -717,6 +746,7 @@ pub(crate) fn send_inner(mut inner: Inner, to: &UnixStream) -> io::Result<()> {
         *inner.ctl.get_mut().map_err(|_| poisoned())? = Some(ctl);
         return Err(e);
     }
+    forksafe::unregister(ctl.as_raw_fd());
     inner.armed = false;
     if let Ok(dup) = inner.pidfd.try_clone() {
         if let Ok(mut v) = MOVED.lock() {
@@ -773,6 +803,7 @@ impl AnySandbox {
         if link.as_os_str() != "anon_inode:[pidfd]" {
             return Err(bad("process handle is not a pidfd"));
         }
+        forksafe::register(ctl.as_raw_fd());
         let inner = Inner {
             tag: String::from_utf8_lossy(&fields[0]).into_owned(),
             id,
@@ -783,6 +814,7 @@ impl AnySandbox {
             cgroup_dir,
             uid,
             armed: true,
+            pid: unsafe { libc::getpid() },
         };
         Ok(AnySandbox { inner })
     }
