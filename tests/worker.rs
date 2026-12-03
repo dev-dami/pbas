@@ -179,12 +179,15 @@ print(errno(56, 0x10000000 | 17, 0, 0, 0, 0))  # clone(CLONE_NEWUSER)
 print(errno(425, 8, ctypes.c_void_p(0)))       # io_uring_setup
 print(errno(321, 0, 0, 0))             # bpf
 print(errno(435, 0, 0))                # clone3 -> ENOSYS
+print(errno(41, 1, 1, 0))              # socket(AF_UNIX)
+import socket; a, b = socket.socketpair(); a.send(b"p"); print("pair" if b.recv(1) == b"p" else "nopair")
+print(errno(41, 2, 2, 0))              # socket(AF_INET, DGRAM) is fine
 "#;
     let out = sb.run(&["python3", "-c", probe]).unwrap();
     let got = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         got.split_whitespace().collect::<Vec<_>>(),
-        ["1", "1", "1", "1", "38"],
+        ["1", "1", "1", "1", "38", "1", "pair", "0"],
         "{got}"
     );
     // Ordinary process work still runs: threads, fork, exec.

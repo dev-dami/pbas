@@ -150,6 +150,44 @@ sb.run(&["true"])?;                      // the owner has it back
 A `Borrow<Shared>` can read stats and ping. `run` exists only on
 `Borrow<Exclusive>`. After revocation every call fails with `BrokenPipe`.
 
+## Run unverified code as an isolated event loop
+
+`Sandbox::worker` starts a guest that stays up and serves requests. The
+guest reads frames from stdin (a 4-byte little-endian length, then the
+bytes) and writes one framed reply per request to stdout. The host treats
+it as hostile:
+
+- every call has a deadline;
+- a reply over `max_frame` (16 MiB by default), output nobody asked for,
+  or a closed stdout ends the call;
+- stderr drains into a bounded 64 KiB tail;
+- any breach kills the guest *and everything it started*, because each
+  worker runs in a cgroup of its own. The sandbox stays usable.
+
+```rust
+use pbas::{Sandbox, Strict};
+use std::time::Duration;
+
+let sb = Sandbox::<Strict>::new("fn")?;
+let mut w = sb.worker(&["python3", "-u", "guest.py"])?;
+let reply = w.call(br#"{"user": 42}"#, Duration::from_millis(500))?;
+```
+
+A warm worker answers in a pipe round trip instead of a process start:
+
+| per event | ms p50 | ms p95 | events/s, one at a time |
+|---|---|---|---|
+| `Worker::call`, Python guest | 0.024 | 0.742 | 4288 |
+| `Worker::call`, Node guest | 0.043 | 1.243 | 2663 |
+| `run` per event, `true` | 3.957 | 27.525 | 109 |
+| `run` per event, Python | 42.453 | 162.438 | 16 |
+| fresh pooled sandbox per event, Python | 41.934 | 165.085 | 16 |
+
+State persists between calls to one worker; that is the point of an event
+loop. Give each tenant its own worker or its own sandbox. `Sandbox::spawn`
+is the lower-level piece: it starts any long-lived process and returns its
+stdin, stdout and stderr, and dropping the `Proc` kills its tree.
+
 ## Allocate from a pool
 
 `Pool<P>` is an allocator for sandboxes: a free list of fresh ones built
@@ -215,7 +253,7 @@ Full output, with each contender's isolation, is in
   a uid and a workdir, which `unshare` doesn't.
 - **More isolation than unshare,** which gets no cgroup limits and runs as
   root, and **about 100 times faster than podman,** which also brings
-  seccomp and its own rootfs (pbas doesn't yet).
+  its own rootfs (pbas doesn't yet).
 
 ## How it works
 
@@ -240,17 +278,33 @@ memory prepared before the clone and raw syscalls only. The details are in
 
 ## Security
 
-pbas uses Linux namespaces, cgroup v2, Landlock and `no_new_privs`.
-Sandboxes share the host kernel. It is not a microVM. Know what v0.1 does
-not do yet:
+pbas uses Linux namespaces, cgroup v2, a uid of its own per sandbox,
+Landlock, `no_new_privs` and a seccomp filter. Sandboxes share the host
+kernel. It is not a microVM.
+
+The seccomp filter (`src/seccomp.rs`) is what makes pbas fit for code
+nobody has reviewed. It shrinks the kernel interface that code can reach.
+It refuses:
+
+- new namespaces, so no user namespace;
+- io_uring, bpf, perf_event_open, userfaultfd and keyrings;
+- ptrace and cross-process memory access;
+- kernel modules, kexec, the mount APIs, clock setting and other admin
+  calls;
+- `socket(AF_UNIX)`.
+
+`clone3` returns ENOSYS so runtimes fall back to `clone`, whose flags the
+filter checks. A foreign syscall ABI (x32, i386) kills the process.
+
+Know what v0.1 does not do yet:
 
 - **No private root filesystem.** Commands see the host filesystem, read-only
-  under `WorkdirOnly`, and can read whatever is world-readable. Pelican's
+  under `WorkdirOnly`, and can read whatever is world-readable to their uid. Pelican's
   images will supply the rootfs (`pivot_root`).
-- **Unix sockets on the host filesystem stay reachable.** Landlock and an
-  empty network namespace don't stop `connect` to a world-writable pathname
-  socket. The rootfs and seccomp close this.
-- **No seccomp filter yet.**
+- **Unix sockets inherited or made with `socketpair` work.** Only new
+  `AF_UNIX` sockets are refused, so a guest can't reach host sockets.
+- **The seccomp filter is a deny-list.** It blocks the known-dangerous
+  calls; an allow-list per runtime would be tighter.
 - **Needs root.** Rootless mode through user namespaces is planned.
 - **`fork` without `exec` copies the owner channel.** Two processes would
   then hold it, and the sandbox lives until both drop it. It is `CLOEXEC`,
@@ -258,12 +312,19 @@ not do yet:
 
 ## Status
 
-v0.1 is a working prototype: 13 integration tests (isolation, Landlock,
-per-sandbox uids, drop, owner SIGKILL, move between processes, downcast,
-both loan kinds, revocation, stalled borrowers, stale guards) and 6 compile-fail doc tests for the rules the compiler
-enforces. Next: rootfs, seccomp, rootless, freeze as a `&mut` operation, an
-explicit `fork()` for copies (pbas's `Clone`), and a C ABI so Pelican's Zig
-code can use it.
+v0.1 is a working prototype, tested on every change:
+
+- **ownership (15 tests):** isolation, Landlock, per-sandbox uids, drop, owner
+  SIGKILL, move between processes, downcast, both loan kinds, revocation,
+  stalled borrowers, stale guards, the pool and the zygote;
+- **workers (6 tests):** event-loop workers, deadlines, size caps, `spawn`, and
+  the seccomp filter;
+- **compile-fail (6 doc tests)** for the rules the compiler enforces;
+- **C and Zig smoke tests.**
+
+Next: a private rootfs, an allow-list seccomp profile per runtime,
+rootless mode, freeze as a `&mut` operation, and an explicit `fork()` for
+copies (pbas's `Clone`).
 
 ## License
 

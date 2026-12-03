@@ -11,6 +11,9 @@
 //!   the root of many local privilege escalations.
 //! - io_uring, bpf, perf_event_open, userfaultfd, keyrings: large or
 //!   historically exploitable interfaces.
+//! - Unix sockets made with `socket(AF_UNIX)`. Without them a process can't
+//!   reach world-writable sockets on the host (snapd's was a root exploit)
+//!   or the host's abstract sockets. `socketpair` still works.
 //! - ptrace and cross-process memory access, kernel modules, kexec, mount
 //!   APIs, clock setting, and the other admin calls.
 //!
@@ -134,7 +137,7 @@ const X32: usize = 2;
 #[cfg(not(target_arch = "x86_64"))]
 const X32: usize = 0;
 
-const LEN: usize = 3 + 1 + X32 + 2 * (DENY_COMMON.len() + DENY_ARCH.len()) + 2 + 5;
+const LEN: usize = 3 + 1 + X32 + 2 * (DENY_COMMON.len() + DENY_ARCH.len()) + 2 + 5 + 5;
 
 const fn build() -> [sock_filter; LEN] {
     let mut f = [stmt(RET_K, RET_KILL); LEN];
@@ -172,6 +175,15 @@ const fn build() -> [sock_filter; LEN] {
     i += 2;
     // clone: allowed unless it asks for a new namespace. Last, because it
     // replaces the syscall number in the accumulator with the flags.
+    // socket: no AF_UNIX, so no connecting to world-writable sockets on
+    // the host (snapd, D-Bus, X11) or abstract ones in a shared network
+    // namespace. socketpair is a separate syscall and stays allowed.
+    f[i] = jump(JEQ_K, libc::SYS_socket as u32, 0, 4);
+    f[i + 1] = stmt(LD_W_ABS, OFF_ARG0_LO);
+    f[i + 2] = jump(JEQ_K, libc::AF_UNIX as u32, 0, 1);
+    f[i + 3] = stmt(RET_K, RET_EPERM);
+    f[i + 4] = stmt(RET_K, RET_ALLOW);
+    i += 5;
     f[i] = jump(JEQ_K, libc::SYS_clone as u32, 0, 3);
     f[i + 1] = stmt(LD_W_ABS, OFF_ARG0_LO);
     f[i + 2] = jump(JSET_K, NS_FLAGS, 0, 1);

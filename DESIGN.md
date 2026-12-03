@@ -151,6 +151,18 @@ Tried first and rejected: exec'ing a fresh init for *every* sandbox. On
 kernel 6.8 that made `Sandbox::new` 13-16 ms p50 against 3-5 ms. Paying
 the exec once, for the zygote, keeps the benefit without that cost.
 
+### Workers: an event loop for untrusted code
+
+`spawn` puts a long-lived process in a loan slot of its own: an exclusive
+channel to init plus a child cgroup. Revoking the slot kills the process
+tree and leaves the sandbox alive, so a `Proc` behaves like a borrow: it
+holds `&Sandbox`, and dropping it kills what it ran. A `Worker` frames
+requests over that process's stdio and treats every byte coming back as
+hostile. Every call has a deadline. Reads are capped at exactly one reply,
+so stray bytes show up at the next call rather than corrupting it. Any
+breach kills the worker. A warm call is a pipe round trip, about 20-40 µs,
+against 40+ ms to start Python for each event.
+
 ## 7. Threat model, v0.1
 
 Inside: an untrusted command running in the sandbox under its own uid from
@@ -166,18 +178,23 @@ anyone else can write to it).
 - Under `NoNet` it has no interfaces besides a down `lo`.
 - It can read other sandboxes' files only if a policy sets a shared fixed
   `UID`.
-- It can read what is world-readable on the host, and connect to
-  world-writable pathname Unix sockets. A private rootfs and seccomp fix
-  this (next).
+- It can read what is world-readable on the host; a private rootfs will
+  hide that (next). It can't open new Unix sockets, since seccomp refuses
+  `socket(AF_UNIX)`, so it can't reach host sockets.
+- It can't make namespaces or use io_uring, bpf, ptrace and the other
+  calls the seccomp filter refuses. That shrinks the kernel interface a
+  guest can attack.
 - A kernel bug can break all of this; run inside a VM for hostile code.
 
 ## 8. Next
 
 1. **Rootfs**: `pivot_root` into a Pelican image (an `Fs` axis value).
-2. **Seccomp**: a default deny list on every command.
+2. **Allow-list seccomp** per runtime (Python, Node, a static binary), on top
+   of today's deny-list.
 3. **Rootless**: user namespaces and a delegated cgroup subtree.
 4. **Freeze and thaw** as `&mut self` operations (`cgroup.freeze`): Pelican's
-   hibernate.
+   hibernate. An idle worker could be frozen between events.
 5. **`fork()`**: an explicit deep copy of workdir and state, pbas's `Clone`.
-6. **C ABI** so Pelican's Zig code can own, move and lend pbas sandboxes,
-   with the same rules enforced at run time.
+
+Done since v0.1 began: the C ABI and Zig binding, the pool, the zygote,
+the seccomp deny-list, and workers.
