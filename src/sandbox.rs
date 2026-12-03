@@ -443,11 +443,12 @@ impl Inner {
         // New Unix sockets only where no host socket can be reached: no
         // host files (private root, and no workspace, whose lower layer is
         // a host directory) and no host abstract sockets (own netns).
-        let seccomp = if spec.rootfs && spec.new_netns && mount.is_none() {
+        let unix = if spec.rootfs && spec.new_netns && mount.is_none() {
             crate::seccomp::ALLOW_UNIX
         } else {
             0
         };
+        let seccomp = spec.seccomp.id() | unix;
         let cfg = InitCfg {
             ctl: init_end.as_raw_fd(),
             cgroup: cgroup_dir.as_raw_fd(),

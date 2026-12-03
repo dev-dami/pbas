@@ -9,7 +9,8 @@
 //! - `/etc`: a short allow-list of host files (dynamic linker, name
 //!   resolution, time zone, certificates), each a read-only bind;
 //! - `/dev`: `null`, `zero`, `full`, `urandom` and `tty` only, plus the
-//!   `fd` and `std*` links;
+//!   `fd` and `std*` links and a private tmpfs `/dev/shm` (POSIX
+//!   semaphores and shared memory, which Python's multiprocessing needs);
 //! - `/proc`: a fresh mount for the sandbox's pid namespace;
 //! - `/tmp`: a private tmpfs, charged to the sandbox's cgroup;
 //! - the workdir (or workspace overlay), read-write, at its host path, so
@@ -262,6 +263,14 @@ pub unsafe fn enter(workdir: &CStr) -> bool {
             c"tmp".as_ptr(),
             c"tmpfs".as_ptr(),
             libc::MS_NOSUID | libc::MS_NODEV,
+            c"mode=1777".as_ptr() as *const _,
+        ) != 0
+        || libc::mkdir(c"dev/shm".as_ptr(), 0o755) != 0
+        || libc::mount(
+            c"tmpfs".as_ptr(),
+            c"dev/shm".as_ptr(),
+            c"tmpfs".as_ptr(),
+            nx,
             c"mode=1777".as_ptr() as *const _,
         ) != 0
         || libc::mkdir(c"proc".as_ptr(), 0o555) != 0

@@ -159,6 +159,7 @@ fn spec_of(p: &pbas_policy) -> io::Result<Spec> {
         pids_max: if p.pids_max == 0 { 256 } else { p.pids_max },
         cpu_max: if p.cpu_max <= 0.0 { 1.0 } else { p.cpu_max },
         uid: p.uid,
+        seccomp: crate::Profile::AllowList(crate::Runtime::Any),
     })
 }
 

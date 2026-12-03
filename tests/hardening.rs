@@ -1,7 +1,7 @@
 //! The v0.1 gaps, closed: private rootfs, AF_UNIX, the seccomp allow-list,
 //! and fork without exec. These need root. They skip themselves otherwise.
 
-use pbas::{HostFs, NoNet, Policy, Sandbox, Strict};
+use pbas::{HostFs, NoNet, Policy, Profile, Runtime, Sandbox, Strict, WorkdirOnly};
 use std::path::Path;
 
 fn root() -> bool {
@@ -77,7 +77,7 @@ fn h1_strict_sandbox_has_a_private_root() {
     let dev = ok(&mut sb, "ls -A /dev | tr '\\n' ' '");
     for name in dev.split_whitespace() {
         assert!(
-            ["null", "zero", "urandom", "full", "tty", "fd", "stdin", "stdout", "stderr"]
+            ["null", "zero", "urandom", "full", "tty", "fd", "stdin", "stdout", "stderr", "shm"]
                 .contains(&name),
             "unexpected /dev/{name}: {dev}"
         );
@@ -156,4 +156,94 @@ fn h2_unix_sockets_stay_refused_where_host_sockets_are_reachable() {
     assert_eq!(out.text(), "refused EPERM");
     drop(ws);
     let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Print the errno (0 on success) of each syscall number given.
+const ERRNO_PROBE: &str = r#"
+import ctypes, sys
+l = ctypes.CDLL(None, use_errno=True)
+out = []
+for nr in map(int, sys.argv[1:]):
+    r = l.syscall(nr, 0, 0, 0, 0, 0)
+    out.append(str(0 if r >= 0 else ctypes.get_errno()))
+print(" ".join(out))
+"#;
+
+macro_rules! profile_policy {
+    ($name:ident, $tag:literal, $profile:expr) => {
+        struct $name;
+        impl Policy for $name {
+            const NAME: &'static str = $tag;
+            type Net = NoNet;
+            type Fs = WorkdirOnly;
+            const SECCOMP: Profile = $profile;
+        }
+    };
+}
+profile_policy!(DenyOnly, "deny", Profile::DenyList);
+profile_policy!(ShellOnly, "shell", Profile::AllowList(Runtime::Shell));
+profile_policy!(NodeOnly, "node", Profile::AllowList(Runtime::Node));
+profile_policy!(PythonOnly, "python", Profile::AllowList(Runtime::Python));
+
+// x86_64 numbers: vhangup, epoll_create1, unshare, clone3.
+#[cfg(target_arch = "x86_64")]
+const PROBE_NRS: [&str; 4] = ["153", "291", "272", "435"];
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn h3_default_is_an_allow_list_that_keeps_the_deny_rules() {
+    if !root() {
+        return;
+    }
+    assert_eq!(Strict::SECCOMP, Profile::AllowList(Runtime::Any));
+    let mut sb = Sandbox::<Strict>::new("h3").unwrap();
+    let mut argv = vec!["python3", "-c", ERRNO_PROBE];
+    argv.extend(PROBE_NRS);
+    let out = sb.run(&argv).unwrap();
+    // vhangup is not listed: ENOSYS. epoll_create1 is. unshare stays
+    // EPERM, clone3 stays ENOSYS.
+    assert_eq!(out.text(), "38 0 1 38", "{}", String::from_utf8_lossy(&out.stderr));
+    // The deny-list profile lets unlisted calls reach the kernel, which
+    // refuses vhangup for a non-root uid with EPERM.
+    let mut d = Sandbox::<DenyOnly>::new("h3d").unwrap();
+    let out = d.run(&argv).unwrap();
+    assert_eq!(out.text(), "1 0 1 38");
+}
+
+#[test]
+#[cfg(target_arch = "x86_64")]
+fn h3_runtime_profiles_run_their_runtime_and_refuse_the_rest() {
+    if !root() {
+        return;
+    }
+    // Shell: coreutils and git work; an event-loop call does not.
+    let mut sh_sb = Sandbox::<ShellOnly>::new("h3sh").unwrap();
+    let script = "set -e; echo a b | cut -d' ' -f2; mkdir -p d/e; touch d/f; cp d/f d/g; ls d | wc -l; \
+        printf 'b\\na\\n' | sort | head -n1; tar cf t.tar d; rm -rf d t.tar; \
+        git init -q r; cd r; git -c user.email=a@b -c user.name=a commit -q --allow-empty -m x; git log --oneline | wc -l";
+    assert_eq!(ok(&mut sh_sb, script), "b\n3\na\n1");
+    let mut argv = vec!["python3", "-c", ERRNO_PROBE];
+    argv.extend(PROBE_NRS);
+    let out = sh_sb.run(&argv).unwrap();
+    assert_eq!(out.text(), "38 38 1 38", "{}", String::from_utf8_lossy(&out.stderr));
+    // Python: threads, subprocess, sockets, epoll, multiprocessing.
+    let mut py = Sandbox::<PythonOnly>::new("h3py").unwrap();
+    let probe = "import threading, subprocess, socket, select, multiprocessing, asyncio\n\
+t = threading.Thread(target=print); t.start(); t.join()\n\
+assert subprocess.run(['true']).returncode == 0\n\
+a, b = socket.socketpair(); select.epoll().register(a)\n\
+asyncio.run(asyncio.sleep(0))\n\
+with multiprocessing.Pool(2) as p: assert p.map(abs, [-1]) == [1]\n\
+print('py ok')";
+    let out = py.run(&["python3", "-c", probe]).unwrap();
+    assert_eq!(out.text(), "\npy ok", "{}", String::from_utf8_lossy(&out.stderr));
+    // Node: fs, child_process, a worker thread, a Unix socket round trip.
+    let mut node = Sandbox::<NodeOnly>::new("h3node").unwrap();
+    let js = "const fs=require('fs'),cp=require('child_process'),net=require('net'),{Worker}=require('worker_threads');\
+fs.writeFileSync('n','x'); cp.execSync('true');\
+const w=new Worker('require(\"worker_threads\").parentPort.postMessage(1)',{eval:true});\
+w.on('message',()=>{w.terminate(); const s=net.createServer(c=>c.end('u')).listen('n.sock',()=>{\
+net.connect('n.sock').on('data',d=>{console.log('node ok');process.exit(0)});});});";
+    let out = node.run(&["node", "-e", js]).unwrap();
+    assert_eq!(out.text(), "node ok", "{}", String::from_utf8_lossy(&out.stderr));
 }

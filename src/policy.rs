@@ -106,6 +106,11 @@ pub trait Policy: Send + Sync + 'static {
     /// sandbox its own uid from a reserved range, so sandboxes can't read
     /// each other's files. A fixed uid is shared by every sandbox using it.
     const UID: u32 = 0;
+    /// The seccomp filter commands run under. The default allow-list
+    /// covers the shell, Python, Node and the tools pbas is tested with;
+    /// pick a [`Runtime`](crate::Runtime) to cut it further, or
+    /// [`Profile::DenyList`](crate::Profile::DenyList) for v0.1's filter.
+    const SECCOMP: crate::Profile = crate::Profile::AllowList(crate::Runtime::Any);
 }
 
 /// The string two processes compare before a sandbox changes hands: the
@@ -126,6 +131,7 @@ pub(crate) struct Spec {
     pub pids_max: u32,
     pub cpu_max: f64,
     pub uid: u32,
+    pub seccomp: crate::Profile,
 }
 
 impl Spec {
@@ -139,12 +145,13 @@ impl Spec {
             pids_max: P::PIDS_MAX,
             cpu_max: P::CPU_MAX,
             uid: P::UID,
+            seccomp: P::SECCOMP,
         }
     }
 
     pub fn fingerprint(&self) -> String {
         format!(
-            "{}:{}:{}:{}:{}:{}:{}",
+            "{}:{}:{}:{}:{}:{}:{}:{}",
             self.name,
             if self.new_netns {
                 NoNet::NAME
@@ -159,7 +166,8 @@ impl Spec {
             self.memory_max,
             self.pids_max,
             self.cpu_max,
-            self.uid
+            self.uid,
+            self.seccomp.id()
         )
     }
 }

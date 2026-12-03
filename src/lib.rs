@@ -144,6 +144,7 @@ pub use policy::{
     Strict, Untrusted, WorkdirOnly,
 };
 pub use pool::{Pool, PoolStats};
+pub use seccomp::{Profile, Runtime};
 pub use sandbox::{gc, AnySandbox, Output, Sandbox, Stats};
 pub use worker::{Proc, Worker, MAX_FRAME};
 pub use workspace::Workspace;
