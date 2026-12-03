@@ -222,7 +222,14 @@ fn copy_layer(from: &Path, to: &Path, from_uid: u32, to_uid: u32) -> io::Result<
             copy_xattrs(&src, &dst)?;
         } else if ft.is_char_device() && m.rdev() == 0 {
             let c = cstr(&dst)?;
-            sys::cvt(unsafe { libc::mknod(c.as_ptr(), libc::S_IFCHR | 0o000, 0) })?;
+            sys::cvt(unsafe { libc::mknod(c.as_ptr(), libc::S_IFCHR, 0) })?;
+        } else if ft.is_file() && xattr(&src, c"trusted.overlay.metacopy").is_some() {
+            // A metadata-only copy-up: its data lives in the base and the
+            // overlay never reads this file's blocks. Keep it a sparse
+            // placeholder, as the overlay made it.
+            fs::File::create(&dst)?.set_len(m.len())?;
+            fs::set_permissions(&dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
+            copy_xattrs(&src, &dst)?;
         } else if ft.is_file() {
             fs::copy(&src, &dst)?;
             fs::set_permissions(&dst, fs::Permissions::from_mode(m.mode() & 0o7777))?;
