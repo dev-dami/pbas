@@ -128,13 +128,28 @@ Spawning inside a sandbox is vfork-style: init clones commands with
 copied. That matters because init is a fork of the owner and carries its
 address space.
 
-Tried and rejected: starting init as a fresh exec (clone with
-`CLONE_VM | CLONE_VFORK` into the namespaces, then re-exec the owner's
-binary, caught by an `.init_array` hook) so init would not carry the
-owner's address space. On kernel 6.8 it made `Sandbox::new` slower, 13-16
-ms p50 against 3-5 ms for the fork path, A/B on the same host, with no gain
-on drop. The fork path stays. It may be worth revisiting for very large
-owners.
+### The zygote
+
+Forking init straight from the owner copies the owner's page tables, sends
+TLB-shootdown IPIs to every CPU running an owner thread, and leaves init
+COW-sharing the owner's heap for its whole life. perf put that at about 30%
+of create CPU, and it grows with the owner, which for Pelican is a large
+daemon. So the owner execs its own binary once as a *zygote* (an
+`.init_array` hook catches the exec before `main`) and asks it, over a
+socket, to fork each init into the namespaces and cgroup. The zygote is
+small and has one thread, so its forks are cheap and don't depend on the
+owner's size. The owner starts one more zygote, up to one per CPU and at
+most 4, only when every running one is busy.
+
+Ownership doesn't move. The owner makes the init socket pair and sends
+the init end with the request; the zygote forks, closes its copies and
+hands back a pidfd. The zygote exits on EOF from the owner. If the hook
+isn't in the main executable (pbas loaded as a `.so`), or
+`PBAS_FORK_INIT=1` is set, creation falls back to forking from the owner.
+
+Tried first and rejected: exec'ing a fresh init for *every* sandbox. On
+kernel 6.8 that made `Sandbox::new` 13-16 ms p50 against 3-5 ms. Paying
+the exec once, for the zygote, keeps the benefit without that cost.
 
 ## 7. Threat model, v0.1
 
