@@ -403,12 +403,15 @@ v0.1 is a working prototype, tested on every change:
 - **isolates (8 tests):** freeze and thaw keep state, a frozen guest uses
   no CPU and dies at once on drop, the pool, tenant isolation, LRU and
   idle eviction, and moving an isolate to another process;
+- **workspaces (5 tests):** copy-on-write views that never touch the base
+  repo, independent workspaces on one repo, merge back as a git branch,
+  layer cleanup on drop, and forking a workspace mid-task;
 - **compile-fail (6 doc tests)** for the rules the compiler enforces;
 - **C and Zig smoke tests.**
 
 Next: a private rootfs, an allow-list seccomp profile per runtime,
 rootless mode, lending an isolate through a revocable stdio proxy, and an
-explicit `fork()` for copies (pbas's `Clone`).
+explicit `fork()` that copies a running sandbox (pbas's `Clone`).
 
 ## License
 
