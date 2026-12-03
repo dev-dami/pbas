@@ -1,0 +1,459 @@
+//! The sandbox's pid 1.
+//!
+//! Runs in the child of a raw `clone3`, inside the new namespaces and cgroup.
+//! It never execs: it brokers the control channels, starts commands and reaps
+//! them. Because the parent may be multi-threaded, nothing here allocates,
+//! locks or panics. All memory it needs was prepared before the clone, and
+//! process creation uses raw `clone3`, not glibc's `fork`, which takes locks.
+//!
+//! Ownership is the owner channel: when every copy of the owner's end is
+//! closed (drop, exit, SIGKILL), `recvmsg` sees EOF and init exits. Init is
+//! pid 1 of the namespace, so the kernel then kills every process in it.
+
+use crate::proto::*;
+use crate::sys;
+use std::ffi::CStr;
+use std::os::fd::RawFd;
+use std::ptr;
+
+/// Everything init needs, built by the owner before the clone. Init only
+/// reads it.
+pub struct InitCfg<'a> {
+    pub ctl: RawFd,
+    pub cgroup: RawFd,
+    pub uid: u32,
+    pub workdir: &'a CStr,
+    pub landlock: bool,
+    /// NULL-terminated `KEY=VALUE` pointers for commands.
+    pub envp: &'a [*const libc::c_char],
+    pub hostname: &'a [u8],
+}
+
+const CTL: RawFd = 3;
+const CGROUP: RawFd = 4;
+const PATH_DIRS: [&[u8]; 3] = [b"/usr/local/bin", b"/usr/bin", b"/bin"];
+
+static mut BUF: [u8; MAX_MSG] = [0; MAX_MSG];
+static mut ARGV: [*const libc::c_char; 257] = [ptr::null(); 257];
+static mut PATHBUF: [u8; 4096] = [0; 4096];
+
+#[derive(Clone, Copy)]
+struct Slot {
+    fd: RawFd,
+    mode: u8,
+    /// A loan's own child cgroup, so revoking it can kill everything the
+    /// borrower started, however it was detached. -1 for the owner.
+    cg: RawFd,
+    /// The loan ended but its cgroup is not removed yet.
+    pending: bool,
+}
+
+const EMPTY: Slot = Slot {
+    fd: -1,
+    mode: 0,
+    cg: -1,
+    pending: false,
+};
+
+/// "l1".."l15", NUL-terminated: the child cgroup of loan slot j.
+fn loan_cg(j: usize) -> [u8; 4] {
+    if j < 10 {
+        [b'l', b'0' + j as u8, 0, 0]
+    } else {
+        [b'l', b'1', b'0' + (j - 10) as u8, 0]
+    }
+}
+
+unsafe fn rmdir_pending(slots: &mut [Slot; MAX_SLOTS]) {
+    for (j, s) in slots.iter_mut().enumerate() {
+        if s.pending
+            && libc::unlinkat(CGROUP, loan_cg(j).as_ptr() as *const _, libc::AT_REMOVEDIR) == 0
+        {
+            s.pending = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Child {
+    pid: libc::pid_t,
+    slot: usize,
+}
+
+fn fail(stage: i32) -> ! {
+    let e = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    let mut m = [ERR, 0, 0, 0, 0, 0, 0, 0, 0];
+    m[1..5].copy_from_slice(&e.to_le_bytes());
+    m[5..9].copy_from_slice(&stage.to_le_bytes());
+    let _ = sys::send_msg(CTL, &m, &[]);
+    unsafe { libc::_exit(1) }
+}
+
+fn reply(fd: RawFd, tag: u8, v: i32) {
+    let mut m = [tag, 0, 0, 0, 0];
+    m[1..5].copy_from_slice(&v.to_le_bytes());
+    let _ = sys::send_msg(fd, &m, &[]);
+}
+
+/// Pin the two inherited fds at 3 and 4, put /dev/null on 0-2 and close the
+/// rest, including every fd the parent process had open.
+unsafe fn settle_fds(cfg: &InitCfg) {
+    let hc = libc::fcntl(cfg.ctl, libc::F_DUPFD, 64);
+    let hg = libc::fcntl(cfg.cgroup, libc::F_DUPFD, 64);
+    if hc < 0 || hg < 0 {
+        libc::_exit(1);
+    }
+    let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
+    if null >= 0 {
+        for fd in 0..3 {
+            libc::dup2(null, fd);
+        }
+    }
+    libc::dup2(hc, CTL);
+    libc::dup2(hg, CGROUP);
+    libc::syscall(libc::SYS_close_range, 5u32, u32::MAX, 0u32);
+}
+
+pub fn run(cfg: &InitCfg) -> ! {
+    unsafe {
+        settle_fds(cfg);
+        libc::prctl(libc::PR_SET_NAME, c"pbas-init".as_ptr());
+
+        // Mounts stay inside this namespace; /proc shows only this pid ns.
+        if libc::mount(
+            ptr::null(),
+            c"/".as_ptr(),
+            ptr::null(),
+            libc::MS_REC | libc::MS_PRIVATE,
+            ptr::null(),
+        ) != 0
+        {
+            fail(1);
+        }
+        let pf = libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC;
+        if libc::mount(
+            c"proc".as_ptr(),
+            c"/proc".as_ptr(),
+            c"proc".as_ptr(),
+            pf,
+            ptr::null(),
+        ) != 0
+        {
+            fail(2);
+        }
+        libc::sethostname(cfg.hostname.as_ptr() as *const _, cfg.hostname.len());
+
+        let ruleset = if cfg.landlock {
+            match crate::landlock::ruleset(cfg.workdir) {
+                Some(fd) => fd,
+                None => fail(3),
+            }
+        } else {
+            -1
+        };
+
+        let mut mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut mask);
+        libc::sigaddset(&mut mask, libc::SIGCHLD);
+        libc::sigprocmask(libc::SIG_BLOCK, &mask, ptr::null_mut());
+        let sfd = libc::signalfd(-1, &mask, libc::SFD_CLOEXEC | libc::SFD_NONBLOCK);
+        if sfd < 0 {
+            fail(4);
+        }
+
+        let mut slots = [EMPTY; MAX_SLOTS];
+        slots[0] = Slot {
+            fd: CTL,
+            mode: MODE_OWNER,
+            cg: -1,
+            pending: false,
+        };
+        let mut kids = [Child { pid: 0, slot: 0 }; 64];
+        reply(CTL, READY, libc::getpid());
+
+        let mut pfds = [libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        }; MAX_SLOTS + 1];
+        loop {
+            pfds[0] = libc::pollfd {
+                fd: sfd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            for (i, s) in slots.iter().enumerate() {
+                pfds[i + 1] = libc::pollfd {
+                    fd: s.fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+            }
+            if libc::poll(pfds.as_mut_ptr(), pfds.len() as _, -1) < 0 {
+                continue;
+            }
+            if pfds[0].revents != 0 {
+                reap(sfd, &mut kids, &slots);
+                rmdir_pending(&mut slots);
+            }
+            for i in 0..MAX_SLOTS {
+                if slots[i].fd >= 0 && pfds[i + 1].revents != 0 {
+                    serve(i, &mut slots, &mut kids, cfg, ruleset);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn reap(sfd: RawFd, kids: &mut [Child; 64], slots: &[Slot; MAX_SLOTS]) {
+    let mut si = [0u8; 128];
+    while libc::read(sfd, si.as_mut_ptr() as *mut _, si.len()) > 0 {}
+    loop {
+        let mut status = 0;
+        let pid = libc::waitpid(-1, &mut status, libc::WNOHANG);
+        if pid <= 0 {
+            return;
+        }
+        for k in kids.iter_mut() {
+            if k.pid == pid {
+                let fd = slots[k.slot].fd;
+                if fd >= 0 {
+                    reply(fd, EXITED, status);
+                }
+                k.pid = 0;
+            }
+        }
+    }
+}
+
+unsafe fn serve(
+    i: usize,
+    slots: &mut [Slot; MAX_SLOTS],
+    kids: &mut [Child; 64],
+    cfg: &InitCfg,
+    ruleset: RawFd,
+) {
+    let fd = slots[i].fd;
+    let mode = slots[i].mode;
+    let buf = &mut *ptr::addr_of_mut!(BUF);
+    let mut fds = [-1; 4];
+    let (n, nfds) = sys::recv_msg(fd, buf, &mut fds).unwrap_or_default();
+    let close_fds = |fds: &[RawFd; 4], nfds: usize| {
+        for f in &fds[..nfds] {
+            libc::close(*f);
+        }
+    };
+    if n == 0 {
+        close_fds(&fds, nfds);
+        if i == 0 {
+            // The owner is gone. Pid 1 exiting kills the whole namespace.
+            libc::_exit(0);
+        }
+        drop_slot(i, slots, kids);
+        return;
+    }
+    let msg = &buf[..n];
+    let owner = mode == MODE_OWNER;
+    match msg[0] {
+        PING => reply(fd, PING, 0),
+        STATS => stats(fd),
+        EXEC if mode == MODE_OWNER || mode == MODE_EXCLUSIVE => {
+            if nfds != 3 {
+                reply(fd, ERR, libc::EINVAL);
+            } else {
+                let busy = kids.iter().filter(|k| k.pid != 0).count();
+                let pid = if busy < kids.len() {
+                    spawn(&msg[1..], &fds, cfg, ruleset, slots[i].cg)
+                } else {
+                    -libc::EAGAIN
+                };
+                if pid > 0 {
+                    if let Some(k) = kids.iter_mut().find(|k| k.pid == 0) {
+                        *k = Child { pid, slot: i };
+                    }
+                    reply(fd, STARTED, pid);
+                } else {
+                    reply(fd, ERR, -pid);
+                }
+            }
+            close_fds(&fds, nfds);
+            return;
+        }
+        LEND if owner && nfds == 1 && n == 2 => {
+            let m = msg[1];
+            rmdir_pending(slots);
+            match slots.iter().position(|s| s.fd < 0 && !s.pending) {
+                Some(j) if m == MODE_SHARED || m == MODE_EXCLUSIVE => {
+                    let name = loan_cg(j);
+                    libc::mkdirat(CGROUP, name.as_ptr() as *const _, 0o755);
+                    let cg = libc::openat(
+                        CGROUP,
+                        name.as_ptr() as *const _,
+                        libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    );
+                    if cg < 0 {
+                        reply(fd, ERR, libc::EIO);
+                    } else {
+                        slots[j] = Slot {
+                            fd: fds[0],
+                            mode: m,
+                            cg,
+                            pending: false,
+                        };
+                        reply(fd, LEND, j as i32);
+                        return;
+                    }
+                }
+                Some(_) => reply(fd, ERR, libc::EINVAL),
+                None => reply(fd, ERR, libc::EMFILE),
+            }
+        }
+        REVOKE if owner && n == 2 => {
+            let j = msg[1] as usize;
+            if j > 0 && j < MAX_SLOTS && slots[j].fd >= 0 {
+                drop_slot(j, slots, kids);
+                reply(fd, REVOKE, 0);
+            } else {
+                reply(fd, ERR, libc::EBADF);
+            }
+        }
+        _ => reply(fd, ERR, libc::EPERM),
+    }
+    close_fds(&fds, nfds);
+}
+
+/// End a loan: close init's end, so the borrower sees EOF, and kill its
+/// cgroup, so nothing the borrower started outlives the borrow, even
+/// processes that daemonized or called setsid.
+unsafe fn drop_slot(j: usize, slots: &mut [Slot; MAX_SLOTS], kids: &mut [Child; 64]) {
+    libc::close(slots[j].fd);
+    let cg = slots[j].cg;
+    if cg >= 0 {
+        let k = libc::openat(
+            cg,
+            c"cgroup.kill".as_ptr(),
+            libc::O_WRONLY | libc::O_CLOEXEC,
+        );
+        if k >= 0 {
+            libc::write(k, b"1".as_ptr() as *const _, 1);
+            libc::close(k);
+        }
+        libc::close(cg);
+    }
+    slots[j] = Slot {
+        pending: cg >= 0,
+        ..EMPTY
+    };
+    for k in kids.iter_mut() {
+        if k.slot == j {
+            k.slot = 0;
+            k.pid = 0;
+        }
+    }
+    rmdir_pending(slots);
+}
+
+unsafe fn stats(fd: RawFd) {
+    let mut out = [0u8; 512];
+    let mut len = 1;
+    out[0] = STATS;
+    let files: [(&[u8], &[u8]); 3] = [
+        (b"memory\n", b"memory.current\0"),
+        (b"pids\n", b"pids.current\0"),
+        (b"cpu\n", b"cpu.stat\0"),
+    ];
+    for (label, file) in files {
+        let mut tmp = [0u8; 128];
+        let got = sys::read_at(CGROUP, file, &mut tmp).unwrap_or(0);
+        for b in label.iter().chain(tmp[..got].iter()) {
+            if len < out.len() {
+                out[len] = *b;
+                len += 1;
+            }
+        }
+    }
+    let _ = sys::send_msg(fd, &out[..len], &[]);
+}
+
+/// Start one command. Returns its pid, or a negative errno.
+unsafe fn spawn(
+    args: &[u8],
+    stdio: &[RawFd; 4],
+    cfg: &InitCfg,
+    ruleset: RawFd,
+    cg: RawFd,
+) -> libc::pid_t {
+    // argv: NUL-separated strings, terminated by a NUL.
+    let argv = &mut *ptr::addr_of_mut!(ARGV);
+    let mut argc = 0;
+    let mut start = 0;
+    for (i, b) in args.iter().enumerate() {
+        if *b == 0 {
+            if argc == argv.len() - 1 {
+                return -libc::E2BIG;
+            }
+            argv[argc] = args[start..].as_ptr() as *const _;
+            argc += 1;
+            start = i + 1;
+        }
+    }
+    if argc == 0 {
+        return -libc::EINVAL;
+    }
+    argv[argc] = ptr::null();
+
+    let pid = match sys::clone3(0, if cg >= 0 { Some(cg) } else { None }, None) {
+        Ok(p) => p,
+        Err(e) => return -e.raw_os_error().unwrap_or(libc::EAGAIN),
+    };
+    if pid > 0 {
+        return pid;
+    }
+    // The command's process. Still no allocation until execve.
+    for (target, fd) in stdio[..3].iter().enumerate() {
+        libc::dup2(*fd, target as RawFd);
+    }
+    let mut empty: libc::sigset_t = std::mem::zeroed();
+    libc::sigemptyset(&mut empty);
+    libc::sigprocmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
+    for sig in 1..32 {
+        libc::signal(sig, libc::SIG_DFL);
+    }
+    libc::setsid();
+    // Raw syscalls, not glibc's setuid family: glibc applies credential
+    // changes to every thread it knows about, and this process inherited the
+    // parent's thread list without the threads, so it would wait forever.
+    let (uid, gid) = (cfg.uid as libc::c_long, cfg.uid as libc::c_long);
+    if libc::syscall(libc::SYS_setgroups, 0, ptr::null::<libc::gid_t>()) != 0
+        || libc::syscall(libc::SYS_setresgid, gid, gid, gid) != 0
+        || libc::syscall(libc::SYS_setresuid, uid, uid, uid) != 0
+    {
+        libc::_exit(126);
+    }
+    libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if ruleset >= 0 && crate::landlock::restrict(ruleset) != 0 {
+        libc::_exit(126);
+    }
+    libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+    if libc::chdir(cfg.workdir.as_ptr()) != 0 {
+        libc::_exit(126);
+    }
+    let file = CStr::from_ptr(argv[0]).to_bytes();
+    if file.contains(&b'/') {
+        libc::execve(argv[0], argv.as_ptr(), cfg.envp.as_ptr());
+    } else {
+        let pb = &mut *ptr::addr_of_mut!(PATHBUF);
+        for dir in PATH_DIRS {
+            let total = dir.len() + 1 + file.len();
+            if total + 1 > pb.len() {
+                continue;
+            }
+            pb[..dir.len()].copy_from_slice(dir);
+            pb[dir.len()] = b'/';
+            pb[dir.len() + 1..total].copy_from_slice(file);
+            pb[total] = 0;
+            libc::execve(pb.as_ptr() as *const _, argv.as_ptr(), cfg.envp.as_ptr());
+        }
+    }
+    libc::_exit(127)
+}

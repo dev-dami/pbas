@@ -1,0 +1,16 @@
+[package]
+name = "pbas"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "Process-based allocated sandboxes: Linux isolation with Rust ownership, borrowing and traits"
+repository = "https://github.com/dev-dami/pbas"
+keywords = ["sandbox", "isolation", "linux", "cgroups", "landlock"]
+categories = ["os::linux-apis"]
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "pbas"
+path = "src/bin/pbas.rs"
