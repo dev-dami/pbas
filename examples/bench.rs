@@ -6,7 +6,7 @@
 //! no network, memory and pids limits, an unprivileged user. Results go to
 //! bench/results.json and bench/RESULTS.md.
 
-use pbas::{Sandbox, Strict};
+use pbas::{Pool, Sandbox, Strict};
 use std::fmt::Write as _;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -188,6 +188,25 @@ fn main() {
         cold_ms: vec![],
         warm_ms: vec![],
     });
+    {
+        let pool = Pool::<Strict>::new("pool", 8).unwrap();
+        pool.wait_full(Duration::from_secs(30));
+        probes.push(Probe {
+            name: "pbas, pooled",
+            isolation: "same as pbas; Pool<Strict> keeps 8 fresh sandboxes built ahead, teardown on a reaper thread",
+            cold: Box::new(move || {
+                let Ok(mut sb) = pool.alloc() else { return false };
+                let ok = sb.run(&["true"]).is_ok_and(|o| o.success());
+                pool.free(sb);
+                ok
+            }),
+            cold_cap: n_cold,
+            warm: None,
+            warm_cap: 0,
+            cold_ms: vec![],
+            warm_ms: vec![],
+        });
+    }
     if have("unshare") {
         let cmd = format!("{UNSHARE} true");
         let c = Command::new("sh")
@@ -308,6 +327,19 @@ fn main() {
                     r
                 });
                 (par, Some(total / n_idle as f64), kill)
+            }
+            "pbas, pooled" => {
+                let pool = Pool::<Strict>::new("ppar", 16).unwrap();
+                pool.wait_full(Duration::from_secs(30));
+                let par = parallel(workers, n_par, || {
+                    let Ok(mut sb) = pool.alloc() else {
+                        return false;
+                    };
+                    let ok = sb.run(&["true"]).is_ok_and(|o| o.success());
+                    pool.free(sb);
+                    ok
+                });
+                (par, None, None)
             }
             "unshare + nsenter" => {
                 let cmd = format!("{UNSHARE} true");

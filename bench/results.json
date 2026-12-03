@@ -1,6 +1,7 @@
 [
-  {"name":"pbas","cold_ms":{"p50":8.041,"p95":21.812,"mean":12.638,"n":40},"warm_ms":{"p50":1.998,"p95":7.728,"mean":3.014,"n":300},"parallel_per_s":166.5,"idle_kib":17.0,"owner_kill":"dies in 53 ms"},
-  {"name":"unshare + nsenter","cold_ms":{"p50":10.883,"p95":22.665,"mean":14.543,"n":40},"warm_ms":{"p50":7.192,"p95":24.657,"mean":10.132,"n":300},"parallel_per_s":113.7,"idle_kib":null,"owner_kill":"dies in 48 ms"},
-  {"name":"systemd-run","cold_ms":{"p50":122.378,"p95":240.269,"mean":135.938,"n":40},"warm_ms":null,"parallel_per_s":11.5,"idle_kib":null,"owner_kill":"dies in 49 ms"},
-  {"name":"podman","cold_ms":{"p50":485.109,"p95":775.640,"mean":533.328,"n":20},"warm_ms":{"p50":301.866,"p95":750.947,"mean":350.968,"n":30},"parallel_per_s":2.1,"idle_kib":2356.8,"owner_kill":"survives (leaks)"}
+  {"name":"pbas","cold_ms":{"p50":9.860,"p95":34.799,"mean":14.660,"n":40},"warm_ms":{"p50":2.489,"p95":11.424,"mean":4.081,"n":300},"parallel_per_s":151.0,"idle_kib":22.1,"owner_kill":"dies in 32 ms"},
+  {"name":"pbas, pooled","cold_ms":{"p50":4.964,"p95":22.755,"mean":8.672,"n":40},"warm_ms":null,"parallel_per_s":223.9,"idle_kib":null,"owner_kill":""},
+  {"name":"unshare + nsenter","cold_ms":{"p50":11.261,"p95":36.501,"mean":18.350,"n":40},"warm_ms":{"p50":8.401,"p95":34.081,"mean":12.170,"n":300},"parallel_per_s":374.1,"idle_kib":null,"owner_kill":"dies in 35 ms"},
+  {"name":"systemd-run","cold_ms":{"p50":107.334,"p95":405.363,"mean":150.395,"n":40},"warm_ms":null,"parallel_per_s":17.0,"idle_kib":null,"owner_kill":"dies in 30 ms"},
+  {"name":"podman","cold_ms":{"p50":862.338,"p95":1391.780,"mean":936.173,"n":20},"warm_ms":{"p50":256.485,"p95":507.283,"mean":284.995,"n":30},"parallel_per_s":2.1,"idle_kib":2380.0,"owner_kill":"survives (leaks)"}
 ]

@@ -1,6 +1,6 @@
 //! These need root (namespaces, cgroups). They skip themselves otherwise.
 
-use pbas::{AnySandbox, Borrow, Exclusive, Online, Sandbox, Shared, Strict};
+use pbas::{AnySandbox, Borrow, Exclusive, Online, Pool, Sandbox, Shared, Strict};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
@@ -336,4 +336,29 @@ fn a_stale_guard_cannot_revoke_a_newer_loan() {
     assert!(b2.alive(), "the newer loan survived the stale revoke");
     drop(second);
     assert!(!b2.alive());
+}
+
+#[test]
+fn pool_hands_out_fresh_sandboxes_fast() {
+    if !root() {
+        return;
+    }
+    let pool = Pool::<Strict>::new("pool", 4).unwrap();
+    assert_eq!(pool.wait_full(Duration::from_secs(10)), 4);
+    let t = Instant::now();
+    let mut sb = pool.alloc().unwrap();
+    let took = t.elapsed();
+    assert!(took < Duration::from_millis(5), "alloc took {took:?}");
+    // Fresh: its workdir is empty, it runs, and it is ours to move or drop.
+    assert_eq!(sh(&mut sb, "ls -A | wc -l"), "0");
+    let cg = sb.cgroup().to_path_buf();
+    pool.free(sb);
+    let end = Instant::now() + Duration::from_secs(5);
+    while cg.exists() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!cg.exists(), "the reaper tore it down");
+    assert_eq!(pool.wait_full(Duration::from_secs(10)), 4, "refilled");
+    assert_eq!(pool.stats().misses, 0);
+    drop(pool); // every ready sandbox dies with the pool
 }

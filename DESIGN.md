@@ -113,7 +113,22 @@ paths are rebuilt from the id and its own roots (the id must be
 `[a-z0-9-]`), the cgroup fd must be that directory, and the pidfd must be a
 pidfd. Otherwise a hostile sender could point `Drop` at any directory.
 
-## 6. Threat model, v0.1
+## 6. Allocation: the pool
+
+The name is literal: sandboxes are allocated. `Pool<P>` is a free list.
+Builder threads keep N fresh sandboxes ready; `alloc` pops one (a mutex
+and a `VecDeque`, so microseconds) and moves ownership to the caller; an
+empty pool falls back to building inline and counts a miss. `free` sends a
+finished sandbox to a reaper thread whose `drop` does the teardown, so
+the caller never waits for cgroup removal. Freed sandboxes are destroyed,
+never recycled: a sandbox that ran code is dirty, and a fresh one is cheap.
+
+Spawning inside a sandbox is vfork-style: init clones commands with
+`CLONE_VM | CLONE_VFORK` on a private static stack, so no page tables are
+copied. That matters because init is a fork of the owner and carries its
+address space.
+
+## 7. Threat model, v0.1
 
 Inside: an untrusted command running in the sandbox under its own uid from
 a reserved range (`0x60000000` + up to 2^20). Workdirs are mode 700 and
@@ -133,7 +148,7 @@ anyone else can write to it).
   this (next).
 - A kernel bug can break all of this; run inside a VM for hostile code.
 
-## 7. Next
+## 8. Next
 
 1. **Rootfs**: `pivot_root` into a Pelican image (an `Fs` axis value).
 2. **Seccomp**: a default deny list on every command.

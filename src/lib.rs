@@ -123,6 +123,7 @@ mod init;
 mod landlock;
 mod loan;
 mod policy;
+mod pool;
 mod proto;
 mod sandbox;
 mod sys;
@@ -133,4 +134,5 @@ pub use policy::{
     fingerprint, FsMode, HostFs, HostNet, NetMode, NoNet, Offline, Online, Policy, ReadOnlyHost,
     Strict, Untrusted, WorkdirOnly,
 };
+pub use pool::{Pool, PoolStats};
 pub use sandbox::{gc, AnySandbox, Output, Sandbox, Stats};

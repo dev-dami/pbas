@@ -150,6 +150,43 @@ sb.run(&["true"])?;                      // the owner has it back
 A `Borrow<Shared>` can read stats and ping. `run` exists only on
 `Borrow<Exclusive>`. After revocation every call fails with `BrokenPipe`.
 
+## Allocate from a pool
+
+`Pool<P>` is an allocator for sandboxes: a free list of fresh ones built
+ahead of time by background threads. `alloc` hands one out in
+microseconds and moves ownership to you; `free` tears it down on a reaper
+thread. Sandboxes are never reused, so nothing leaks between jobs.
+
+```rust
+use pbas::{Pool, Strict};
+
+let pool = Pool::<Strict>::new("job", 8)?;
+let mut sb = pool.alloc()?;               // already built
+sb.run(&["make", "test"])?;
+pool.free(sb);                            // teardown off your path
+```
+
+## Use it from Zig or C (Pelican)
+
+`include/pbas.h` is the C ABI and `zig/pbas.zig` wraps it for Zig. C has no
+borrow checker, so the same rules are checked at run time, like `RefCell`:
+`pbas_send` consumes the handle, and `pbas_run`, `pbas_drop` and `pbas_send`
+return `-EBUSY` while a loan forbids them.
+
+```zig
+const pbas = @import("pbas.zig");
+
+const sb = try pbas.Sandbox.init("job", pbas.Policy.strict);
+var out = try sb.run(&.{ "sh", "-c", "echo hi", null });
+defer out.deinit();
+const loan = try sb.lend(true);        // sb.run now returns error.Busy
+loan.revoke();
+try sb.deinit();
+```
+
+Build `libpbas.a` with `cargo build --release --lib` and link it with
+`-lc -lgcc_s`. `scripts/c-smoke.sh` and `zig/smoke.zig` exercise both.
+
 ## How it works
 
 ```
