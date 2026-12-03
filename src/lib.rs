@@ -120,6 +120,7 @@
 
 pub mod ffi;
 mod init;
+mod isolate;
 mod landlock;
 mod layer;
 mod loan;
@@ -134,6 +135,7 @@ mod worker;
 mod workspace;
 mod zygote;
 
+pub use isolate::{Isolate, IsolatePool, Tenants};
 pub use layer::Change;
 pub use loan::{Borrow, Exclusive, Lent, Mode, Shared};
 pub use policy::{

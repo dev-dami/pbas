@@ -240,6 +240,49 @@ sb.run(&["make", "test"])?;
 pool.free(sb);                            // teardown off your path
 ```
 
+## Isolates: event loops that spin up and down
+
+An `Isolate<P>` is a sandbox and a worker owned together, built for many
+short-lived tenants the way V8 isolates are, without KVM. Between calls
+its guest is frozen with `cgroup.freeze`: it keeps all its memory and gets
+no CPU. A call thaws it, runs, and freezes it again. Dropping it kills the
+guest, everything it started and the sandbox at once, frozen or not.
+
+```rust
+use pbas::{IsolatePool, Strict, Tenants};
+use std::time::Duration;
+
+// Built, started and warmed up ahead of time, then frozen.
+let pool = IsolatePool::<Strict>::with_warmup("fn", &["python3", "-u", "guest.py"], 8, b"{}")?;
+let mut tenants = Tenants::new(pool, 1000);       // LRU cap
+let r = tenants.call("acme", br#"{"op": "sum"}"#, Duration::from_millis(500))?;
+tenants.reap_idle(Duration::from_secs(300));       // kill tenants idle 5 min
+
+// Hand one tenant's isolate to another process, such as another session.
+let iso = tenants.take("acme").unwrap();
+iso.send(&stream)?;                                // there: Isolate::<Strict>::recv
+```
+
+Each tenant gets its own isolate, so its own sandbox: its own uid, pid
+namespace, cgroup and address space. Tenants never share a process or a
+uid, so one tenant's variables and files can't be reached from another.
+
+Python guest, 4 shared CPUs ([bench/ISOLATES.md](bench/ISOLATES.md)):
+
+| step | ms p50 |
+|---|---|
+| cold spin-up, `Isolate::start` to first reply | 45 |
+| pooled spin-up, `alloc` to first reply | 0.8-2.7 |
+| freeze / thaw | 0.024 / 0.022 |
+| call while frozen when idle (thaw, call, freeze) | 0.14 |
+| spin-down, drop to cgroup removed | 3.6 |
+| CPU while frozen, busy-loop guest | 0 |
+| memory per frozen isolate (cgroup charge) | 3.9 MiB |
+
+`Worker::freeze`, `thaw` and `freeze_when_idle` give the same on a plain
+worker. Lending an isolate for a while, with revocation, is not there yet:
+the guest's stdio pipes can't be taken back without a proxy in between.
+
 ## Use it from Zig or C (Pelican)
 
 `include/pbas.h` is the C ABI and `zig/pbas.zig` wraps it for Zig. C has no
@@ -357,12 +400,15 @@ v0.1 is a working prototype, tested on every change:
   stalled borrowers, stale guards, the pool and the zygote;
 - **workers (7 tests):** event-loop workers, deadlines, size caps, hostile
   guests, `spawn`, and the seccomp filter;
+- **isolates (8 tests):** freeze and thaw keep state, a frozen guest uses
+  no CPU and dies at once on drop, the pool, tenant isolation, LRU and
+  idle eviction, and moving an isolate to another process;
 - **compile-fail (6 doc tests)** for the rules the compiler enforces;
 - **C and Zig smoke tests.**
 
 Next: a private rootfs, an allow-list seccomp profile per runtime,
-rootless mode, freeze as a `&mut` operation, and an explicit `fork()` for
-copies (pbas's `Clone`).
+rootless mode, lending an isolate through a revocable stdio proxy, and an
+explicit `fork()` for copies (pbas's `Clone`).
 
 ## License
 
