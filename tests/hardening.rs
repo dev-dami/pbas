@@ -247,3 +247,71 @@ net.connect('n.sock').on('data',d=>{console.log('node ok');process.exit(0)});});
     let out = node.run(&["node", "-e", js]).unwrap();
     assert_eq!(out.text(), "node ok", "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+fn wait_empty(cg: &Path) -> bool {
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < end {
+        let empty = std::fs::read_to_string(cg.join("cgroup.events"))
+            .map(|e| e.contains("populated 0"))
+            .unwrap_or(true);
+        if empty {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// Start `pbas hold-fork [args]` and read its one line.
+fn hold_fork(args: &[&str]) -> (std::process::Child, std::path::PathBuf, i64) {
+    use std::io::BufRead;
+    let mut owner = std::process::Command::new(env!("CARGO_BIN_EXE_pbas"))
+        .arg("hold-fork")
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(owner.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let mut it = line.split_whitespace();
+    let cg = std::path::PathBuf::from(it.next().expect("cgroup"));
+    let n = it.next().expect("number").parse().unwrap();
+    (owner, cg, n)
+}
+
+fn cleanup(cg: &Path) {
+    let _ = std::fs::remove_dir(cg);
+    let _ = std::fs::remove_dir_all(Path::new("/var/lib/pbas").join(cg.file_name().unwrap()));
+}
+
+#[test]
+fn h4_owner_forks_without_exec_then_dies_and_the_sandbox_dies() {
+    if !root() {
+        return;
+    }
+    let (mut owner, cg, child) = hold_fork(&[]);
+    owner.kill().unwrap(); // SIGKILL: no destructor runs
+    owner.wait().unwrap();
+    let gone = wait_empty(&cg);
+    // The forked child is still alive, holding its copy of everything.
+    let child_alive = unsafe { libc::kill(child as i32, 0) } == 0;
+    unsafe { libc::kill(child as i32, libc::SIGKILL) };
+    cleanup(&cg);
+    assert!(child_alive, "the forked child outlived the owner");
+    assert!(gone, "the forked child's copy must not keep the sandbox alive");
+}
+
+#[test]
+fn h4_a_forked_copy_dropping_the_sandbox_does_not_tear_it_down() {
+    if !root() {
+        return;
+    }
+    let (mut owner, cg, status) = hold_fork(&["drop"]);
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    wait_empty(&cg);
+    cleanup(&cg);
+    assert_eq!(status, 0, "the real owner can still run commands");
+}

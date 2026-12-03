@@ -121,6 +121,7 @@
 pub mod ffi;
 mod init;
 mod isolate;
+mod forksafe;
 mod landlock;
 mod rootfs;
 mod layer;
