@@ -1,4 +1,6 @@
 #![allow(non_camel_case_types)]
+// C callers pass raw pointers by design; every one is NULL-checked before use.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 //! The C ABI, for Pelican (Zig) and any other language.
 //!
 //! C has no borrow checker, so this layer checks the same rules at run time,
