@@ -44,6 +44,10 @@ stays locked forever in the child. Init therefore:
   list without the threads, so it waits forever. The integration tests hit
   exactly this under parallel load before the fix.
 
+Init never blocks on a peer. Replies go out with `MSG_DONTWAIT`; if a
+loan's socket is full because the borrower stopped reading, init drops that
+loan. A borrower can't stall pid 1, so it can't stall the owner either.
+
 Startup: pin the owner channel at fd 3 and the cgroup dir at fd 4, put
 `/dev/null` on 0 to 2, `close_range` the rest (including every fd the parent
 had open), make mounts private, mount `/proc`, set the hostname, build the
@@ -62,6 +66,10 @@ the workdir and `execve`s with a clean environment.
 | owner API | `lend(&self) -> Lent<'_, Shared>` | `lend_mut(&mut self) -> Lent<'_, Exclusive>` |
 | borrower API | `Borrow<Shared>`: `stats`, `alive` | `Borrow<Exclusive>`: also `run` |
 | while it is out | owner keeps `&self` methods | owner can't call anything on `sb` |
+
+Each loan has a slot and a generation. `REVOKE` names both, so a guard
+outliving its loan (the borrower left and the slot was reused) can't
+revoke the newer loan.
 
 In the owner's process the borrow checker enforces the table: the guard's
 lifetime is the borrow's. Across processes the init enforces it: each loan
@@ -100,9 +108,17 @@ Types don't exist at run time, so a moved sandbox carries a fingerprint
 then `downcast::<P>()` returns `Err(self)` on a mismatch, so a wrong guess
 doesn't destroy the sandbox.
 
+The receiver trusts nothing else in the message. The cgroup and workdir
+paths are rebuilt from the id and its own roots (the id must be
+`[a-z0-9-]`), the cgroup fd must be that directory, and the pidfd must be a
+pidfd. Otherwise a hostile sender could point `Drop` at any directory.
+
 ## 6. Threat model, v0.1
 
-Inside: an untrusted command running as uid 65534 in the sandbox.
+Inside: an untrusted command running in the sandbox under its own uid from
+a reserved range (`0x60000000` + up to 2^20). Workdirs are mode 700 and
+owned by that uid, under a root-owned work root (`/var/lib/pbas`, refused if
+anyone else can write to it).
 
 - It can't signal or ptrace init (pid 1 ignores signals it has no handler
   for, and init is root).
@@ -110,7 +126,10 @@ Inside: an untrusted command running as uid 65534 in the sandbox.
 - Under `WorkdirOnly` it can't write outside its workdir, including world
   writable `/tmp`.
 - Under `NoNet` it has no interfaces besides a down `lo`.
-- It can read what uid 65534 can read on the host. A private rootfs fixes
+- It can read other sandboxes' files only if a policy sets a shared fixed
+  `UID`.
+- It can read what is world-readable on the host, and connect to
+  world-writable pathname Unix sockets. A private rootfs and seccomp fix
   this (next).
 - A kernel bug can break all of this; run inside a VM for hostile code.
 

@@ -51,7 +51,8 @@ fn baseline_isolation() {
         "2",
         "own pid namespace, init is pid 1"
     );
-    assert_eq!(sh(&mut sb, "id -u"), "65534");
+    assert_eq!(sh(&mut sb, "id -u"), sb.uid().to_string());
+    assert!(sb.uid() >= 0x6000_0000, "a uid from the reserved range");
     assert_eq!(sh(&mut sb, "hostname"), "pbas");
     assert_eq!(
         sh(
@@ -147,6 +148,8 @@ fn owner_sigkill_kills_the_sandbox() {
         "the kernel closed the owner channel and init took the namespace down"
     );
     let _ = std::fs::remove_dir(&cg);
+    // Nobody was left to clean up; pbas::gc() would, after a minute.
+    let _ = std::fs::remove_dir_all(Path::new("/var/lib/pbas").join(cg.file_name().unwrap()));
 }
 
 #[test]
@@ -266,4 +269,71 @@ fn borrowed_work_dies_with_the_loan() {
     }
     assert_eq!(sb.stats().unwrap().pids, 1, "only init is left");
     writeln!(std::io::sink(), "{:?}", sb).unwrap();
+}
+
+#[test]
+fn sandboxes_cannot_read_each_other() {
+    if !root() {
+        return;
+    }
+    let mut a = Sandbox::<Strict>::new("peer-a").unwrap();
+    let mut b = Sandbox::<Strict>::new("peer-b").unwrap();
+    assert_ne!(a.uid(), b.uid());
+    sh(&mut a, "echo secret > key");
+    let path = a.workdir().join("key");
+    let out = b.run(&["cat", path.to_str().unwrap()]).unwrap();
+    assert!(!out.success(), "b read a's file: {}", out.text());
+}
+
+#[test]
+fn a_borrower_that_stops_reading_loses_the_loan() {
+    if !root() {
+        return;
+    }
+    let sb = Sandbox::<Strict>::new("stall").unwrap();
+    assert!(sb.stats().is_ok());
+    let mut loan = sb.lend().unwrap();
+    let b = loan.take().unwrap();
+    // Flood init with pings and never read a reply.
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&b);
+    let mut sent = 0;
+    for _ in 0..100_000 {
+        let r = unsafe {
+            libc::send(
+                fd,
+                b"P".as_ptr() as *const _,
+                1,
+                libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
+            )
+        };
+        if r < 0 {
+            break;
+        }
+        sent += 1;
+    }
+    assert!(sent > 0);
+    // Init dropped the loan instead of blocking, and still serves the owner.
+    let end = Instant::now() + Duration::from_secs(5);
+    while b.alive() && Instant::now() < end {} // drains the replies init did send
+    assert!(!b.alive(), "init dropped the stalled loan");
+    drop(loan);
+    let mut sb = sb;
+    assert_eq!(sh(&mut sb, "echo still here"), "still here");
+}
+
+#[test]
+fn a_stale_guard_cannot_revoke_a_newer_loan() {
+    if !root() {
+        return;
+    }
+    let sb = Sandbox::<Strict>::new("gen").unwrap();
+    let mut first = sb.lend().unwrap();
+    drop(first.take().unwrap()); // the borrower leaves; init frees the slot
+    std::thread::sleep(Duration::from_millis(100));
+    let mut second = sb.lend().unwrap(); // reuses the slot
+    let b2 = second.take().unwrap();
+    drop(first); // revokes the first loan only
+    assert!(b2.alive(), "the newer loan survived the stale revoke");
+    drop(second);
+    assert!(!b2.alive());
 }

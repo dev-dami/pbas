@@ -1,7 +1,7 @@
 //! The owned sandbox.
 
 use crate::init::{self, InitCfg};
-use crate::policy::{fingerprint, FsMode, NetMode, Policy};
+use crate::policy::{fingerprint, Policy, Spec};
 use crate::proto::*;
 use crate::sys;
 use crate::wire;
@@ -59,6 +59,8 @@ pub(crate) struct Inner {
     pub(crate) cgroup_dir: OwnedFd,
     pub(crate) cgroup: PathBuf,
     pub(crate) workdir: PathBuf,
+    /// The uid sandboxed commands run as.
+    pub(crate) uid: u32,
     /// False once ownership left this process.
     pub(crate) armed: bool,
 }
@@ -68,6 +70,7 @@ impl Drop for Inner {
         if !self.armed {
             return;
         }
+        reap_moved();
         // 1. Close the owner channel: init sees EOF and exits, and the
         //    kernel kills every process in its pid namespace.
         drop(self.ctl.get_mut().map(|c| c.take()).unwrap_or(None));
@@ -163,7 +166,68 @@ fn cgroup_root() -> PathBuf {
 fn work_root() -> PathBuf {
     std::env::var_os("PBAS_WORK_ROOT")
         .map(PathBuf::from)
-        .unwrap_or_else(|| "/tmp/pbas".into())
+        .unwrap_or_else(|| "/var/lib/pbas".into())
+}
+
+/// Create the work root if needed and refuse one another user could tamper
+/// with: it must be a real directory owned by us, writable by no one else.
+fn check_work_root() -> io::Result<PathBuf> {
+    let root = work_root();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o711)
+        .create(&root)?;
+    let m = fs::symlink_metadata(&root)?;
+    let me = unsafe { libc::geteuid() };
+    if !m.is_dir() || m.uid() != me || m.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a directory owned by uid {me} and not group or world writable",
+                root.display()
+            ),
+        ));
+    }
+    Ok(root)
+}
+
+/// First uid of the range pbas gives out, one per sandbox.
+const UID_BASE: u32 = 0x6000_0000;
+const UID_SPAN: u32 = 1 << 20;
+
+/// A uid no live sandbox uses, so sandboxes can't read each other's
+/// workdirs. Workdirs are owned by their sandbox's uid, so the work root
+/// lists the uids in use.
+fn alloc_uid(seed: &str) -> io::Result<u32> {
+    let used: std::collections::HashSet<u32> = fs::read_dir(work_root())
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| e.metadata().ok())
+                .map(|m| m.uid())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut h: u32 = 0x811c_9dc5;
+    for b in seed.bytes() {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    for i in 0..UID_SPAN {
+        let uid = UID_BASE + (h.wrapping_add(i.wrapping_mul(2_654_435_761)) % UID_SPAN);
+        if !used.contains(&uid) {
+            return Ok(uid);
+        }
+    }
+    Err(io::Error::other("no free sandbox uid"))
+}
+
+/// Ids are `name-hex`: safe to join onto a root path.
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 48
+        && !id.starts_with('-')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn new_id(name: &str) -> io::Result<String> {
@@ -190,7 +254,7 @@ fn new_id(name: &str) -> io::Result<String> {
     Ok(format!("{name}-{:08x}", (mix ^ (mix >> 29)) as u32))
 }
 
-fn make_cgroup<P: Policy>(id: &str) -> io::Result<(PathBuf, OwnedFd)> {
+fn make_cgroup(id: &str, spec: &Spec) -> io::Result<(PathBuf, OwnedFd)> {
     let root = cgroup_root();
     if !root.exists() {
         fs::create_dir_all(&root)?;
@@ -202,12 +266,12 @@ fn make_cgroup<P: Policy>(id: &str) -> io::Result<(PathBuf, OwnedFd)> {
     let path = root.join(id);
     fs::create_dir(&path)?;
     let setup = || -> io::Result<()> {
-        fs::write(path.join("memory.max"), P::MEMORY_MAX.to_string())?;
+        fs::write(path.join("memory.max"), spec.memory_max.to_string())?;
         let _ = fs::write(path.join("memory.swap.max"), "0");
-        fs::write(path.join("pids.max"), P::PIDS_MAX.to_string())?;
+        fs::write(path.join("pids.max"), spec.pids_max.to_string())?;
         fs::write(
             path.join("cpu.max"),
-            format!("{} 100000", (P::CPU_MAX * 100_000.0).max(1000.0) as u64),
+            format!("{} 100000", (spec.cpu_max * 100_000.0).max(1000.0) as u64),
         )?;
         Ok(())
     };
@@ -219,58 +283,56 @@ fn make_cgroup<P: Policy>(id: &str) -> io::Result<(PathBuf, OwnedFd)> {
     Ok((path, dir.into()))
 }
 
-impl<P: Policy> Sandbox<P> {
-    /// Build a sandbox and start its init. Needs root (or a delegated cgroup
-    /// subtree via `PBAS_CGROUP_ROOT`, plus the namespace rights).
-    ///
-    /// ```no_run
-    /// use pbas::{Sandbox, Strict};
-    /// let mut sb = Sandbox::<Strict>::new("build")?;
-    /// let out = sb.run(&["sh", "-c", "echo hi from $(hostname)"])?;
-    /// assert_eq!(out.text(), "hi from pbas");
-    /// # Ok::<(), std::io::Error>(())
-    /// ```
-    pub fn new(name: &str) -> io::Result<Self> {
+impl Inner {
+    /// Build a sandbox from a runtime spec and start its init.
+    pub(crate) fn create(name: &str, spec: &Spec) -> io::Result<Inner> {
         reap_moved();
         let id = new_id(name)?;
-        let (cgroup, cgroup_dir) = make_cgroup::<P>(&id)?;
+        let (cgroup, cgroup_dir) = make_cgroup(&id, spec)?;
         let workdir = work_root().join(&id);
         let fail = |e: io::Error, cgroup: &Path, workdir: &Path| {
             let _ = fs::remove_dir(cgroup);
             let _ = fs::remove_dir_all(workdir);
             e
         };
+        let uid = if spec.uid == 0 {
+            alloc_uid(&id)?
+        } else {
+            spec.uid
+        };
         let prep = || -> io::Result<()> {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o711)
-                .create(work_root())?;
+            check_work_root()?;
             fs::DirBuilder::new().mode(0o700).create(&workdir)?;
+            // fchown through an O_NOFOLLOW fd: never follow a swapped path.
             let c = CString::new(workdir.as_os_str().as_bytes())?;
-            sys::cvt(unsafe { libc::chown(c.as_ptr(), P::UID, P::UID) })?;
+            let fd = sys::cvt(unsafe {
+                libc::open(
+                    c.as_ptr(),
+                    libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            })?;
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            sys::cvt(unsafe { libc::fchown(fd.as_raw_fd(), uid, uid) })?;
             Ok(())
         };
         if let Err(e) = prep() {
             return Err(fail(e, &cgroup, &workdir));
         }
-        match Self::start(&id, &cgroup_dir, &workdir) {
+        match Self::start(&id, &cgroup_dir, &workdir, uid, spec) {
             Ok((ctl, pidfd, pid)) => {
                 let inner = Inner {
                     id,
-                    tag: fingerprint::<P>(),
+                    tag: spec.fingerprint(),
                     ctl: Mutex::new(Some(ctl)),
                     pidfd,
                     cgroup_dir,
                     cgroup,
                     workdir,
+                    uid,
                     armed: true,
                 };
-                let sb = Sandbox {
-                    inner,
-                    _p: PhantomData,
-                };
-                sb.verify(pid)?;
-                Ok(sb)
+                inner.verify(pid, spec)?;
+                Ok(inner)
             }
             Err(e) => Err(fail(e, &cgroup, &workdir)),
         }
@@ -280,6 +342,8 @@ impl<P: Policy> Sandbox<P> {
         id: &str,
         cgroup_dir: &OwnedFd,
         workdir: &Path,
+        uid: u32,
+        spec: &Spec,
     ) -> io::Result<(OwnedFd, OwnedFd, libc::pid_t)> {
         let (owner_end, init_end) = sys::seqpacket_pair()?;
         // Everything init reads is allocated now, before the clone.
@@ -299,16 +363,16 @@ impl<P: Policy> Sandbox<P> {
         let cfg = InitCfg {
             ctl: init_end.as_raw_fd(),
             cgroup: cgroup_dir.as_raw_fd(),
-            uid: P::UID,
+            uid,
             workdir: &wd,
-            landlock: <P::Fs as FsMode>::LANDLOCK,
+            landlock: spec.landlock,
             envp: &envp,
             hostname: b"pbas",
         };
         let mut flags =
             (libc::CLONE_NEWPID | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS)
                 as u64;
-        if <P::Net as NetMode>::NEW_NETNS {
+        if spec.new_netns {
             flags |= libc::CLONE_NEWNET as u64;
         }
         let mut pidfd: RawFd = -1;
@@ -361,14 +425,10 @@ impl<P: Policy> Sandbox<P> {
         ))
     }
 
-    /// Trust, then verify: check the kernel built what the type promises.
-    fn verify(&self, pid: libc::pid_t) -> io::Result<()> {
+    /// Trust, then verify: check the kernel built what the spec promises.
+    fn verify(&self, pid: libc::pid_t, spec: &Spec) -> io::Result<()> {
         let ns = |p: &str| fs::metadata(p).map(|m| m.ino());
-        for (kind, must_differ) in [
-            ("pid", true),
-            ("mnt", true),
-            ("net", <P::Net as NetMode>::NEW_NETNS),
-        ] {
+        for (kind, must_differ) in [("pid", true), ("mnt", true), ("net", spec.new_netns)] {
             let host = ns(&format!("/proc/self/ns/{kind}"))?;
             let sbx = ns(&format!("/proc/{pid}/ns/{kind}"))?;
             if must_differ && host == sbx {
@@ -378,6 +438,44 @@ impl<P: Policy> Sandbox<P> {
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn run<S: AsRef<OsStr>>(&mut self, argv: &[S]) -> io::Result<Output> {
+        let ctl = self.ctl.get_mut().map_err(|_| poisoned())?;
+        let fd = ctl.as_ref().ok_or_else(gone)?;
+        run_on(fd.as_raw_fd(), argv)
+    }
+
+    pub(crate) fn stats(&self) -> io::Result<Stats> {
+        let mut s = Stats::default();
+        let mut buf = [0u8; 256];
+        let dir = self.cgroup_dir.as_raw_fd();
+        let n = sys::read_at(dir, b"memory.current\0", &mut buf)?;
+        s.memory_bytes = parse_u64(&buf[..n]);
+        let n = sys::read_at(dir, b"pids.current\0", &mut buf)?;
+        s.pids = parse_u64(&buf[..n]);
+        let n = sys::read_at(dir, b"cpu.stat\0", &mut buf)?;
+        s.cpu_usec = cpu_usec(&buf[..n]);
+        Ok(s)
+    }
+}
+
+impl<P: Policy> Sandbox<P> {
+    /// Build a sandbox and start its init. Needs root (or a delegated cgroup
+    /// subtree via `PBAS_CGROUP_ROOT`, plus the namespace rights).
+    ///
+    /// ```no_run
+    /// use pbas::{Sandbox, Strict};
+    /// let mut sb = Sandbox::<Strict>::new("build")?;
+    /// let out = sb.run(&["sh", "-c", "echo hi from $(hostname)"])?;
+    /// assert_eq!(out.text(), "hi from pbas");
+    /// # Ok::<(), std::io::Error>(())
+    /// ```
+    pub fn new(name: &str) -> io::Result<Self> {
+        Ok(Sandbox {
+            inner: Inner::create(name, &Spec::of::<P>())?,
+            _p: PhantomData,
+        })
     }
 
     /// The sandbox id: its name plus a random suffix.
@@ -396,26 +494,21 @@ impl<P: Policy> Sandbox<P> {
         &self.inner.cgroup
     }
 
+    /// The uid its commands run as: unique to this sandbox unless the
+    /// policy sets [`Policy::UID`].
+    pub fn uid(&self) -> u32 {
+        self.inner.uid
+    }
+
     /// Run a command to completion. Needs `&mut self`: only the owner, or the
     /// one exclusive borrower, can run things.
     pub fn run<S: AsRef<OsStr>>(&mut self, argv: &[S]) -> io::Result<Output> {
-        let ctl = self.inner.ctl.get_mut().map_err(|_| poisoned())?;
-        let fd = ctl.as_ref().ok_or_else(gone)?;
-        run_on(fd.as_raw_fd(), argv)
+        self.inner.run(argv)
     }
 
     /// Read memory, pids and CPU use. Needs only `&self`.
     pub fn stats(&self) -> io::Result<Stats> {
-        let mut s = Stats::default();
-        let mut buf = [0u8; 256];
-        let dir = self.inner.cgroup_dir.as_raw_fd();
-        let n = sys::read_at(dir, b"memory.current\0", &mut buf)?;
-        s.memory_bytes = parse_u64(&buf[..n]);
-        let n = sys::read_at(dir, b"pids.current\0", &mut buf)?;
-        s.pids = parse_u64(&buf[..n]);
-        let n = sys::read_at(dir, b"cpu.stat\0", &mut buf)?;
-        s.cpu_usec = cpu_usec(&buf[..n]);
-        Ok(s)
+        self.inner.stats()
     }
 
     /// Lend shared, read-only access: the borrower can observe (stats, ping)
@@ -457,13 +550,9 @@ impl<P: Policy> Sandbox<P> {
     }
 }
 
-fn send_inner(mut inner: Inner, to: &UnixStream) -> io::Result<()> {
-    let payload = [
-        inner.tag.as_bytes(),
-        inner.id.as_bytes(),
-        inner.cgroup.as_os_str().as_bytes(),
-        inner.workdir.as_os_str().as_bytes(),
-    ];
+pub(crate) fn send_inner(mut inner: Inner, to: &UnixStream) -> io::Result<()> {
+    let uid = inner.uid.to_string();
+    let payload = [inner.tag.as_bytes(), inner.id.as_bytes(), uid.as_bytes()];
     let ctl = inner
         .ctl
         .get_mut()
@@ -510,22 +599,41 @@ impl AnySandbox {
         let (fields, fds) = wire::recv(from, wire::MOVE, 3)?;
         let mut it = fds.into_iter();
         let (ctl, pidfd, cgroup_dir) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
-        if fields.len() != 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "bad sandbox message",
-            ));
+        let bad = |m: &str| io::Error::new(io::ErrorKind::InvalidData, m.to_string());
+        if fields.len() != 3 {
+            return Err(bad("bad sandbox message"));
         }
-        let s = |b: &Vec<u8>| String::from_utf8_lossy(b).into_owned();
-        let p = |b: &Vec<u8>| PathBuf::from(OsStr::from_bytes(b));
+        let id = String::from_utf8_lossy(&fields[1]).into_owned();
+        if !valid_id(&id) {
+            return Err(bad("bad sandbox id"));
+        }
+        let uid: u32 = String::from_utf8_lossy(&fields[2])
+            .parse()
+            .map_err(|_| bad("bad uid"))?;
+        // Paths come from our own roots, never from the message, and the
+        // handles must be what they claim: the cgroup fd is that directory,
+        // the pidfd is a pidfd.
+        let cgroup = cgroup_root().join(&id);
+        let workdir = work_root().join(&id);
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        sys::cvt(unsafe { libc::fstat(cgroup_dir.as_raw_fd(), &mut st) })?;
+        let m = fs::metadata(&cgroup)?;
+        if st.st_ino != m.ino() || st.st_dev != m.dev() {
+            return Err(bad("cgroup handle does not match the sandbox id"));
+        }
+        let link = fs::read_link(format!("/proc/self/fd/{}", pidfd.as_raw_fd()))?;
+        if link.as_os_str() != "anon_inode:[pidfd]" {
+            return Err(bad("process handle is not a pidfd"));
+        }
         let inner = Inner {
-            tag: s(&fields[0]),
-            id: s(&fields[1]),
-            cgroup: p(&fields[2]),
-            workdir: p(&fields[3]),
+            tag: String::from_utf8_lossy(&fields[0]).into_owned(),
+            id,
+            cgroup,
+            workdir,
             ctl: Mutex::new(Some(ctl)),
             pidfd,
             cgroup_dir,
+            uid,
             armed: true,
         };
         Ok(AnySandbox { inner })
@@ -644,40 +752,54 @@ pub(crate) fn run_on<S: AsRef<OsStr>>(fd: RawFd, argv: &[S]) -> io::Result<Outpu
     if n < 5 || reply[0] != STARTED {
         return Err(io::Error::other("unexpected reply to exec"));
     }
-    let (stdout, stderr) = drain(out_r, err_r)?;
-    loop {
-        let n = recv_reply(fd, &mut reply)?;
-        if n >= 5 && reply[0] == EXITED {
-            let ws = i32_le(&reply[1..]);
-            let status = if libc::WIFEXITED(ws) {
-                libc::WEXITSTATUS(ws)
-            } else {
-                128 + libc::WTERMSIG(ws)
-            };
-            return Ok(Output {
-                status,
-                stdout,
-                stderr,
-            });
-        }
-    }
+    let (status, stdout, stderr) = collect(fd, out_r, err_r)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
-/// Read two pipes to EOF without deadlocking on either.
-fn drain(out: OwnedFd, err: OwnedFd) -> io::Result<(Vec<u8>, Vec<u8>)> {
+/// Read both pipes and wait for the EXITED reply, together. The reply is
+/// always consumed, so it can't be mistaken for the answer to a later
+/// request. Once the command exits, output still arriving within 200 ms is
+/// kept; a process it left running that holds the pipes open doesn't block.
+fn collect(ctl: RawFd, out: OwnedFd, err: OwnedFd) -> io::Result<(i32, Vec<u8>, Vec<u8>)> {
     let mut files = [Some(fs::File::from(out)), Some(fs::File::from(err))];
     let mut bufs = [Vec::new(), Vec::new()];
     let mut chunk = [0u8; 8192];
-    while files.iter().any(Option::is_some) {
-        let mut pfds: Vec<libc::pollfd> = files
-            .iter()
-            .map(|f| libc::pollfd {
-                fd: f.as_ref().map_or(-1, |f| f.as_fd().as_raw_fd()),
+    let mut status: Option<i32> = None;
+    let mut deadline = Instant::now();
+    loop {
+        let open = files.iter().any(Option::is_some);
+        if status.is_some() && (!open || Instant::now() >= deadline) {
+            break;
+        }
+        let fd_of = |f: &Option<fs::File>| f.as_ref().map_or(-1, |f| f.as_fd().as_raw_fd());
+        let mut pfds = [
+            libc::pollfd {
+                fd: fd_of(&files[0]),
                 events: libc::POLLIN,
                 revents: 0,
-            })
-            .collect();
-        if unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) } < 0 {
+            },
+            libc::pollfd {
+                fd: fd_of(&files[1]),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: if status.is_none() { ctl } else { -1 },
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let timeout = match status {
+            Some(_) => deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32,
+            None => -1,
+        };
+        if unsafe { libc::poll(pfds.as_mut_ptr(), 3, timeout) } < 0 {
             let e = io::Error::last_os_error();
             if e.kind() == io::ErrorKind::Interrupted {
                 continue;
@@ -690,16 +812,28 @@ fn drain(out: OwnedFd, err: OwnedFd) -> io::Result<(Vec<u8>, Vec<u8>)> {
             }
             if let Some(f) = files[i].as_mut() {
                 match f.read(&mut chunk) {
-                    Ok(0) => files[i] = None,
-                    Ok(n) => bufs[i].extend_from_slice(&chunk[..n]),
+                    Ok(n) if n > 0 => bufs[i].extend_from_slice(&chunk[..n]),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(e),
+                    _ => files[i] = None,
                 }
+            }
+        }
+        if pfds[2].revents != 0 {
+            let mut reply = [0u8; 64];
+            let n = recv_reply(ctl, &mut reply)?;
+            if n >= 5 && reply[0] == EXITED {
+                let ws = i32_le(&reply[1..]);
+                status = Some(if libc::WIFEXITED(ws) {
+                    libc::WEXITSTATUS(ws)
+                } else {
+                    128 + libc::WTERMSIG(ws)
+                });
+                deadline = Instant::now() + Duration::from_millis(200);
             }
         }
     }
     let [a, b] = bufs;
-    Ok((a, b))
+    Ok((status.unwrap_or(-1), a, b))
 }
 
 /// Remove cgroups and workdirs left by owners that were SIGKILLed: the

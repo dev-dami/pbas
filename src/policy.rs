@@ -97,23 +97,64 @@ pub trait Policy: Send + Sync + 'static {
     const PIDS_MAX: u32 = 256;
     /// CPUs, written to `cpu.max` as quota over a 100 ms period.
     const CPU_MAX: f64 = 1.0;
-    /// The uid and gid sandboxed commands run as.
-    const UID: u32 = 65534;
+    /// The uid and gid sandboxed commands run as. 0, the default, gives each
+    /// sandbox its own uid from a reserved range, so sandboxes can't read
+    /// each other's files. A fixed uid is shared by every sandbox using it.
+    const UID: u32 = 0;
 }
 
 /// The string two processes compare before a sandbox changes hands: the
 /// policy's name, axes and limits.
 pub fn fingerprint<P: Policy>() -> String {
-    format!(
-        "{}:{}:{}:{}:{}:{}:{}",
-        P::NAME,
-        <P::Net as NetMode>::NAME,
-        <P::Fs as FsMode>::NAME,
-        P::MEMORY_MAX,
-        P::PIDS_MAX,
-        P::CPU_MAX,
-        P::UID
-    )
+    Spec::of::<P>().fingerprint()
+}
+
+/// A policy as plain values: what the kernel builds. Typed code gets it
+/// from a [`Policy`]; the C ABI builds it at run time.
+#[derive(Clone, Debug)]
+pub(crate) struct Spec {
+    pub name: String,
+    pub new_netns: bool,
+    pub landlock: bool,
+    pub memory_max: u64,
+    pub pids_max: u32,
+    pub cpu_max: f64,
+    pub uid: u32,
+}
+
+impl Spec {
+    pub fn of<P: Policy>() -> Spec {
+        Spec {
+            name: P::NAME.to_string(),
+            new_netns: <P::Net as NetMode>::NEW_NETNS,
+            landlock: <P::Fs as FsMode>::LANDLOCK,
+            memory_max: P::MEMORY_MAX,
+            pids_max: P::PIDS_MAX,
+            cpu_max: P::CPU_MAX,
+            uid: P::UID,
+        }
+    }
+
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}:{}:{}",
+            self.name,
+            if self.new_netns {
+                NoNet::NAME
+            } else {
+                HostNet::NAME
+            },
+            if self.landlock {
+                WorkdirOnly::NAME
+            } else {
+                HostFs::NAME
+            },
+            self.memory_max,
+            self.pids_max,
+            self.cpu_max,
+            self.uid
+        )
+    }
 }
 
 /// The sandbox has no network: its own empty network namespace.

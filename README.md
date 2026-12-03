@@ -74,9 +74,9 @@ The `pbas` binary runs one command in a fresh sandbox:
 ```sh
 cargo install --git https://github.com/dev-dami/pbas
 sudo pbas run -- sh -c 'id -u; hostname; ls /proc | grep -c "^[0-9]"'
-# 65534
+# 1610921987     a uid of its own
 # pbas
-# 4
+# 4              init, sh, ls and grep: its own pid namespace
 ```
 
 ## Quick start
@@ -115,8 +115,9 @@ impl Policy for Tests {
 | `Untrusted` | both | safe to hand secrets or hostile input |
 
 Every sandbox, whatever its policy, gets its own pid, mount, IPC and UTS
-namespaces, its own cgroup with memory, pids and CPU limits (swap off), the
-unprivileged uid 65534, and `no_new_privs`. Built in: `Strict` (offline,
+namespaces, its own cgroup with memory, pids and CPU limits (swap off), its
+own unprivileged uid (so sandboxes can't read each other's files), and
+`no_new_privs`. Built in: `Strict` (offline,
 read-only host) and `Online` (host network, read-only host).
 
 ## Move a sandbox to another process
@@ -157,7 +158,7 @@ A `Borrow<Shared>` can read stats and ping. `run` exists only on
 │ Sandbox<Strict>  │═════════════════▶│ pbas-init (pid 1)                         │
 │  ctl  pidfd  cg  │  SOCK_SEQPACKET  │  brokers channels, starts and reaps       │
 └──────────────────┘                  │                                           │
- borrower process                     │  ├─ sh -c ...        uid 65534, Landlock  │
+ borrower process                     │  ├─ sh -c ...        own uid, Landlock    │
 ┌──────────────────┐  loan channel    │  └─ cgroup l3/       one per loan:        │
 │ Borrow<Exclusive>│═════════════════▶│      make test       killed on revoke     │
 └──────────────────┘                  └───────────────────────────────────────────┘
@@ -177,8 +178,11 @@ Sandboxes share the host kernel. It is not a microVM. Know what v0.1 does
 not do yet:
 
 - **No private root filesystem.** Commands see the host filesystem, read-only
-  under `WorkdirOnly`, and read whatever uid 65534 can read. Pelican's
+  under `WorkdirOnly`, and can read whatever is world-readable. Pelican's
   images will supply the rootfs (`pivot_root`).
+- **Unix sockets on the host filesystem stay reachable.** Landlock and an
+  empty network namespace don't stop `connect` to a world-writable pathname
+  socket. The rootfs and seccomp close this.
 - **No seccomp filter yet.**
 - **Needs root.** Rootless mode through user namespaces is planned.
 - **`fork` without `exec` copies the owner channel.** Two processes would
@@ -187,9 +191,9 @@ not do yet:
 
 ## Status
 
-v0.1 is a working prototype: 10 integration tests (isolation, Landlock,
-drop, owner SIGKILL, move between processes, downcast, both loan kinds,
-revocation) and 6 compile-fail doc tests for the rules the compiler
+v0.1 is a working prototype: 13 integration tests (isolation, Landlock,
+per-sandbox uids, drop, owner SIGKILL, move between processes, downcast,
+both loan kinds, revocation, stalled borrowers, stale guards) and 6 compile-fail doc tests for the rules the compiler
 enforces. Next: rootfs, seccomp, rootless, freeze as a `&mut` operation, an
 explicit `fork()` for copies (pbas's `Clone`), and a C ABI so Pelican's Zig
 code can use it.

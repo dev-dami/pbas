@@ -16,7 +16,7 @@ use crate::wire;
 use std::ffi::OsStr;
 use std::io;
 use std::marker::PhantomData;
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::Mutex;
 
@@ -49,13 +49,22 @@ impl Mode for Exclusive {
 pub struct Lent<'a, M: Mode> {
     ctl: &'a Mutex<Option<OwnedFd>>,
     id: &'a str,
-    slot: u8,
+    loan: LoanId,
     end: Option<OwnedFd>,
     _m: PhantomData<M>,
 }
 
-pub(crate) fn lend<M: Mode>(inner: &Inner, mode: u8) -> io::Result<Lent<'_, M>> {
-    debug_assert_eq!(mode, M::TAG);
+/// A loan's slot in init plus its generation, so a stale guard can't
+/// revoke a later loan that reused the slot.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LoanId {
+    pub slot: u8,
+    pub gen: u32,
+}
+
+/// Ask init for a new channel in `mode`. Returns its slot and the
+/// borrower's end.
+pub(crate) fn open_loan(inner: &Inner, mode: u8) -> io::Result<(LoanId, OwnedFd)> {
     let (mine, theirs) = sys::seqpacket_pair()?;
     let guard = inner.ctl.lock().map_err(|_| poisoned())?;
     let fd = guard.as_ref().ok_or_else(gone)?;
@@ -66,14 +75,56 @@ pub(crate) fn lend<M: Mode>(inner: &Inner, mode: u8) -> io::Result<Lent<'_, M>> 
         &[theirs.as_raw_fd()],
         &mut reply,
     )?;
-    if n < 5 || reply[0] != LEND {
+    if n < 9 || reply[0] != LEND {
         return Err(io::Error::other("unexpected reply to lend"));
     }
+    let id = LoanId {
+        slot: i32_le(&reply[1..]) as u8,
+        gen: i32_le(&reply[5..]) as u32,
+    };
+    Ok((id, mine))
+}
+
+/// End the loan in `slot`: init closes it and kills the loan's cgroup.
+pub(crate) fn revoke(ctl: &Mutex<Option<OwnedFd>>, id: LoanId) {
+    if let Ok(guard) = ctl.lock() {
+        if let Some(fd) = guard.as_ref() {
+            let mut reply = [0u8; 16];
+            let g = id.gen.to_le_bytes();
+            let _ = request(
+                fd.as_raw_fd(),
+                &[REVOKE, id.slot, g[0], g[1], g[2], g[3]],
+                &[],
+                &mut reply,
+            );
+        }
+    }
+}
+
+/// Receive a loan of any mode: (mode, channel, sandbox id).
+pub(crate) fn recv_any(from: &UnixStream) -> io::Result<(u8, OwnedFd, String)> {
+    let (fields, mut fds) = wire::recv(from, wire::LOAN, 1)?;
+    if fields.len() != 2 || fields[0].len() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad loan message",
+        ));
+    }
+    Ok((
+        fields[0][0],
+        fds.remove(0),
+        String::from_utf8_lossy(&fields[1]).into_owned(),
+    ))
+}
+
+pub(crate) fn lend<M: Mode>(inner: &Inner, mode: u8) -> io::Result<Lent<'_, M>> {
+    debug_assert_eq!(mode, M::TAG);
+    let (loan, end) = open_loan(inner, mode)?;
     Ok(Lent {
         ctl: &inner.ctl,
         id: &inner.id,
-        slot: i32_le(&reply[1..]) as u8,
-        end: Some(mine),
+        loan,
+        end: Some(end),
         _m: PhantomData,
     })
 }
@@ -111,12 +162,7 @@ impl<M: Mode> Lent<'_, M> {
 impl<M: Mode> Drop for Lent<'_, M> {
     fn drop(&mut self) {
         drop(self.end.take());
-        if let Ok(guard) = self.ctl.lock() {
-            if let Some(fd) = guard.as_ref() {
-                let mut reply = [0u8; 16];
-                let _ = request(fd.as_raw_fd(), &[REVOKE, self.slot], &[], &mut reply);
-            }
-        }
+        revoke(self.ctl, self.loan);
     }
 }
 
@@ -132,16 +178,16 @@ pub struct Borrow<M: Mode> {
 impl<M: Mode> Borrow<M> {
     /// Receive a loan sent with [`Lent::send`]. Fails if the mode differs.
     pub fn recv(from: &UnixStream) -> io::Result<Self> {
-        let (fields, mut fds) = wire::recv(from, wire::LOAN, 1)?;
-        if fields.len() != 2 || fields[0].as_slice() != [M::TAG] {
+        let (mode, ctl, id) = recv_any(from)?;
+        if mode != M::TAG {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "loan mode differs from the requested one",
             ));
         }
         Ok(Borrow {
-            ctl: fds.remove(0),
-            id: String::from_utf8_lossy(&fields[1]).into_owned(),
+            ctl,
+            id,
             _m: PhantomData,
         })
     }
@@ -152,26 +198,7 @@ impl<M: Mode> Borrow<M> {
 
     /// Resource use, read by the sandbox's init.
     pub fn stats(&self) -> io::Result<Stats> {
-        let mut reply = [0u8; 512];
-        let n = request(self.ctl.as_raw_fd(), &[STATS], &[], &mut reply)?;
-        let text = String::from_utf8_lossy(&reply[1..n]);
-        let mut s = Stats::default();
-        let mut parts = text.split_inclusive('\n');
-        let mut section = "";
-        let mut cpu = String::new();
-        for line in &mut parts {
-            match line.trim_end() {
-                "memory" | "pids" | "cpu" => section = line.trim_end(),
-                v => match section {
-                    "memory" => s.memory_bytes = parse_u64(v.as_bytes()),
-                    "pids" => s.pids = parse_u64(v.as_bytes()),
-                    "cpu" => cpu.push_str(line),
-                    _ => {}
-                },
-            }
-        }
-        s.cpu_usec = cpu_usec(cpu.as_bytes());
-        Ok(s)
+        stats_on(self.ctl.as_raw_fd())
     }
 
     /// True while the loan is live.
@@ -183,9 +210,40 @@ impl<M: Mode> Borrow<M> {
     }
 }
 
+impl<M: Mode> std::os::fd::AsRawFd for Borrow<M> {
+    /// The loan channel, for callers that poll it.
+    fn as_raw_fd(&self) -> RawFd {
+        self.ctl.as_raw_fd()
+    }
+}
+
 impl Borrow<Exclusive> {
     /// Run a command, as the owner would. Only an exclusive loan can.
     pub fn run<S: AsRef<OsStr>>(&mut self, argv: &[S]) -> io::Result<Output> {
         run_on(self.ctl.as_raw_fd(), argv)
     }
+}
+
+/// Stats over a loan channel, read by init.
+pub(crate) fn stats_on(fd: RawFd) -> io::Result<Stats> {
+    let mut reply = [0u8; 512];
+    let n = request(fd, &[STATS], &[], &mut reply)?;
+    let text = String::from_utf8_lossy(&reply[1..n]);
+    let mut s = Stats::default();
+    let mut parts = text.split_inclusive('\n');
+    let mut section = "";
+    let mut cpu = String::new();
+    for line in &mut parts {
+        match line.trim_end() {
+            "memory" | "pids" | "cpu" => section = line.trim_end(),
+            v => match section {
+                "memory" => s.memory_bytes = parse_u64(v.as_bytes()),
+                "pids" => s.pids = parse_u64(v.as_bytes()),
+                "cpu" => cpu.push_str(line),
+                _ => {}
+            },
+        }
+    }
+    s.cpu_usec = cpu_usec(cpu.as_bytes());
+    Ok(s)
 }

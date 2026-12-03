@@ -46,6 +46,9 @@ struct Slot {
     cg: RawFd,
     /// The loan ended but its cgroup is not removed yet.
     pending: bool,
+    /// Which loan holds the slot, so a stale guard can't revoke a newer
+    /// loan that reused it.
+    gen: u32,
 }
 
 const EMPTY: Slot = Slot {
@@ -53,7 +56,12 @@ const EMPTY: Slot = Slot {
     mode: 0,
     cg: -1,
     pending: false,
+    gen: 0,
 };
+
+/// Set when a reply could not be sent without blocking. Init never blocks
+/// on a peer: a borrower that stops reading loses its loan.
+static mut STALLED: bool = false;
 
 /// "l1".."l15", NUL-terminated: the child cgroup of loan slot j.
 fn loan_cg(j: usize) -> [u8; 4] {
@@ -89,10 +97,16 @@ fn fail(stage: i32) -> ! {
     unsafe { libc::_exit(1) }
 }
 
+fn send(fd: RawFd, m: &[u8]) {
+    if sys::send_msg_flags(fd, m, &[], libc::MSG_DONTWAIT).is_err() {
+        unsafe { STALLED = true };
+    }
+}
+
 fn reply(fd: RawFd, tag: u8, v: i32) {
     let mut m = [tag, 0, 0, 0, 0];
     m[1..5].copy_from_slice(&v.to_le_bytes());
-    let _ = sys::send_msg(fd, &m, &[]);
+    send(fd, &m);
 }
 
 /// Pin the two inherited fds at 3 and 4, put /dev/null on 0-2 and close the
@@ -112,6 +126,14 @@ unsafe fn settle_fds(cfg: &InitCfg) {
     libc::dup2(hc, CTL);
     libc::dup2(hg, CGROUP);
     libc::syscall(libc::SYS_close_range, 5u32, u32::MAX, 0u32);
+    // Drop the parent's signal handlers and mask: a signal sent to init
+    // must not run owner code inside the sandbox.
+    let mut empty: libc::sigset_t = std::mem::zeroed();
+    libc::sigemptyset(&mut empty);
+    libc::sigprocmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
+    for sig in 1..32 {
+        libc::signal(sig, libc::SIG_DFL);
+    }
 }
 
 pub fn run(cfg: &InitCfg) -> ! {
@@ -167,7 +189,9 @@ pub fn run(cfg: &InitCfg) -> ! {
             mode: MODE_OWNER,
             cg: -1,
             pending: false,
+            gen: 0,
         };
+        let mut gen = 0u32;
         let mut kids = [Child { pid: 0, slot: 0 }; 64];
         reply(CTL, READY, libc::getpid());
 
@@ -193,19 +217,23 @@ pub fn run(cfg: &InitCfg) -> ! {
                 continue;
             }
             if pfds[0].revents != 0 {
-                reap(sfd, &mut kids, &slots);
+                reap(sfd, &mut kids, &mut slots);
                 rmdir_pending(&mut slots);
             }
             for i in 0..MAX_SLOTS {
                 if slots[i].fd >= 0 && pfds[i + 1].revents != 0 {
-                    serve(i, &mut slots, &mut kids, cfg, ruleset);
+                    STALLED = false;
+                    serve(i, &mut slots, &mut kids, cfg, ruleset, &mut gen);
+                    if STALLED && i > 0 && slots[i].fd >= 0 {
+                        drop_slot(i, &mut slots, &mut kids);
+                    }
                 }
             }
         }
     }
 }
 
-unsafe fn reap(sfd: RawFd, kids: &mut [Child; 64], slots: &[Slot; MAX_SLOTS]) {
+unsafe fn reap(sfd: RawFd, kids: &mut [Child; 64], slots: &mut [Slot; MAX_SLOTS]) {
     let mut si = [0u8; 128];
     while libc::read(sfd, si.as_mut_ptr() as *mut _, si.len()) > 0 {}
     loop {
@@ -214,14 +242,22 @@ unsafe fn reap(sfd: RawFd, kids: &mut [Child; 64], slots: &[Slot; MAX_SLOTS]) {
         if pid <= 0 {
             return;
         }
+        let mut stalled = 0;
         for k in kids.iter_mut() {
             if k.pid == pid {
                 let fd = slots[k.slot].fd;
                 if fd >= 0 {
+                    STALLED = false;
                     reply(fd, EXITED, status);
+                    if STALLED && k.slot > 0 {
+                        stalled = k.slot;
+                    }
                 }
                 k.pid = 0;
             }
+        }
+        if stalled > 0 {
+            drop_slot(stalled, slots, kids);
         }
     }
 }
@@ -232,6 +268,7 @@ unsafe fn serve(
     kids: &mut [Child; 64],
     cfg: &InitCfg,
     ruleset: RawFd,
+    gen: &mut u32,
 ) {
     let fd = slots[i].fd;
     let mode = slots[i].mode;
@@ -294,13 +331,18 @@ unsafe fn serve(
                     if cg < 0 {
                         reply(fd, ERR, libc::EIO);
                     } else {
+                        *gen = gen.wrapping_add(1);
                         slots[j] = Slot {
                             fd: fds[0],
                             mode: m,
                             cg,
                             pending: false,
+                            gen: *gen,
                         };
-                        reply(fd, LEND, j as i32);
+                        let mut r = [LEND, 0, 0, 0, 0, 0, 0, 0, 0];
+                        r[1..5].copy_from_slice(&(j as i32).to_le_bytes());
+                        r[5..9].copy_from_slice(&gen.to_le_bytes());
+                        send(fd, &r);
                         return;
                     }
                 }
@@ -308,9 +350,10 @@ unsafe fn serve(
                 None => reply(fd, ERR, libc::EMFILE),
             }
         }
-        REVOKE if owner && n == 2 => {
+        REVOKE if owner && n == 6 => {
             let j = msg[1] as usize;
-            if j > 0 && j < MAX_SLOTS && slots[j].fd >= 0 {
+            let g = i32_le(&msg[2..6]) as u32;
+            if j > 0 && j < MAX_SLOTS && slots[j].fd >= 0 && slots[j].gen == g {
                 drop_slot(j, slots, kids);
                 reply(fd, REVOKE, 0);
             } else {
@@ -372,7 +415,7 @@ unsafe fn stats(fd: RawFd) {
             }
         }
     }
-    let _ = sys::send_msg(fd, &out[..len], &[]);
+    send(fd, &out[..len]);
 }
 
 /// Start one command. Returns its pid, or a negative errno.

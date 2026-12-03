@@ -96,6 +96,16 @@ struct CmsgBuf([u8; 64]);
 
 /// Send one message, attaching `fds` with SCM_RIGHTS. Never raises SIGPIPE.
 pub fn send_msg(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize> {
+    send_msg_flags(sock, data, fds, 0)
+}
+
+/// [`send_msg`] with extra flags, such as `MSG_DONTWAIT`.
+pub fn send_msg_flags(
+    sock: RawFd,
+    data: &[u8],
+    fds: &[RawFd],
+    flags: libc::c_int,
+) -> io::Result<usize> {
     debug_assert!(fds.len() <= 4);
     let mut iov = libc::iovec {
         iov_base: data.as_ptr() as *mut _,
@@ -121,7 +131,7 @@ pub fn send_msg(sock: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize> {
         }
     }
     loop {
-        let n = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+        let n = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL | flags) };
         if n >= 0 {
             return Ok(n as usize);
         }
