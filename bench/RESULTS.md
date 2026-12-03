@@ -1,16 +1,16 @@
 # pbas benchmark
 
-Host: Linux 6.8.0-151-generic, 4 CPUs (AMD EPYC Processor (with IBPB)), load average 3.27 3.24 3.22 at start (other workloads were running). Full run. Run as root, release build; latency measured round-robin across contenders.
+Host: Linux 6.8.0-151-generic, 4 CPUs (AMD EPYC Processor (with IBPB)), load average 5.33 4.01 3.45 at start (other workloads were running). Full run. Run as root, release build; latency measured round-robin across contenders.
 
 | | create + run `true` + destroy, ms p50 / p95 | exec in a live sandbox, ms p50 / p95 | parallel sandboxes/s | idle memory per sandbox | owner SIGKILLed |
 |---|---|---|---|---|---|
-| **pbas** | 9.17 / 24.02 | 2.91 / 19.53 | 57 | 18 KiB | dies in 39 ms |
-| **pbas, pooled** | 5.45 / 22.85 | n/a | 107 | n/a | n/a |
-| **unshare + nsenter** | 10.26 / 63.02 | 10.06 / 50.31 | 133 | n/a | dies in 41 ms |
-| **systemd-run** | 111.21 / 338.08 | n/a | 14 | n/a | survives (leaks) |
-| **podman** | 696.49 / 1146.12 | 485.25 / 987.34 | 3 | 2377 KiB | survives (leaks) |
+| **pbas** | 11.24 / 77.68 | 2.48 / 11.39 | 133 | 17 KiB | dies in 39 ms |
+| **pbas, pooled** | 4.30 / 40.93 | n/a | 417 | n/a | n/a |
+| **unshare + nsenter** | 12.63 / 41.33 | 8.65 / 33.37 | 304 | n/a | dies in 56 ms |
+| **systemd-run** | 187.85 / 426.32 | n/a | 19 | n/a | dies in 44 ms |
+| **podman** | 1027.80 / 1420.95 | 309.88 / 689.54 | 3 | 2339 KiB | survives (leaks) |
 
-Time to a ready sandbox (nothing run): `Sandbox::new` 8.85 ms p50 (34.45 p95); `Pool::alloc` 12.0 µs p50 (1502.5 p95).
+Time to a ready sandbox (nothing run): `Sandbox::new` 4.34 ms p50 (40.20 p95); `Pool::alloc` 5.3 µs p50 (445.1 p95).
 
 Isolation each contender had:
 

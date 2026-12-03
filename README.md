@@ -187,6 +187,36 @@ try sb.deinit();
 Build `libpbas.a` with `cargo build --release --lib` and link it with
 `-lc -lgcc_s`. `scripts/c-smoke.sh` and `zig/smoke.zig` exercise both.
 
+## Benchmark
+
+`cargo run --release --example bench` (as root) runs pbas against the
+isolation tools found on the host. All contenders run round-robin, so host
+load hits them alike. This run was on a shared 4-CPU VM with other work
+running (load average 5.3), so treat p95 as noise and compare within a row.
+Full output, with each contender's isolation, is in
+[bench/RESULTS.md](bench/RESULTS.md).
+
+| | create + run `true` + destroy, ms p50 / p95 | exec in a live sandbox, ms p50 / p95 | parallel sandboxes/s | idle memory per sandbox | owner SIGKILLed |
+|---|---|---|---|---|---|
+| **pbas** | 11.24 / 77.68 | 2.48 / 11.39 | 133 | 17 KiB | dies in 39 ms |
+| **pbas, pooled** | 4.30 / 40.93 | n/a | 417 | n/a | n/a |
+| **unshare + nsenter** | 12.63 / 41.33 | 8.65 / 33.37 | 304 | n/a | dies in 56 ms |
+| **systemd-run** | 187.85 / 426.32 | n/a | 19 | n/a | dies in 44 ms |
+| **podman** | 1027.80 / 1420.95 | 309.88 / 689.54 | 3 | 2339 KiB | survives (leaks) |
+
+- **Fastest start.** A pooled sandbox is ready in 5 µs (`Pool::alloc`, p50). A
+  new one takes 4.3 ms to be ready and 11 ms for a full create, run and destroy.
+- **Exec in a live sandbox: 2.5 ms**, near this host's floor for spawning any
+  process, and 3.5 times faster than `nsenter`.
+- **Owner SIGKILL never leaks.** The kernel tears pbas down; podman leaks the
+  container.
+- **Parallel throughput.** The pool leads (417/s). Without it, pbas (133/s)
+  trails bare `unshare`. Each pbas sandbox also creates and removes a cgroup,
+  a uid and a workdir, which `unshare` doesn't.
+- **More isolation than unshare,** which gets no cgroup limits and runs as
+  root, and **about 100 times faster than podman,** which also brings
+  seccomp and its own rootfs (pbas doesn't yet).
+
 ## How it works
 
 ```
