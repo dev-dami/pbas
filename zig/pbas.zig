@@ -73,7 +73,25 @@ extern fn pbas_borrow_run(b: *RawBorrow, argv: [*:null]const ?[*:0]const u8, out
 extern fn pbas_borrow_free(b: *RawBorrow) void;
 extern fn pbas_gc() c_int;
 
-pub const Error = error{ Busy, PermissionDenied, Revoked, InvalidArgument, Failed };
+const RawWorker = opaque {};
+pub const Bytes = extern struct {
+    data: ?[*]u8,
+    len: usize,
+
+    pub fn slice(self: *const Bytes) []const u8 {
+        return if (self.data) |p| p[0..self.len] else "";
+    }
+    pub fn deinit(self: *Bytes) void {
+        pbas_bytes_free(self);
+    }
+};
+extern fn pbas_worker_new(sb: *RawSandbox, argv: [*:null]const ?[*:0]const u8, out: *?*RawWorker) c_int;
+extern fn pbas_worker_call(w: *RawWorker, req: ?[*]const u8, len: usize, timeout_ms: u32, reply: *Bytes) c_int;
+extern fn pbas_worker_stderr(w: *const RawWorker, len: *usize) ?[*]const u8;
+extern fn pbas_worker_free(w: *RawWorker) void;
+extern fn pbas_bytes_free(b: *Bytes) void;
+
+pub const Error = error{ Busy, PermissionDenied, Revoked, InvalidArgument, TimedOut, BadReply, Failed };
 
 fn check(rc: c_int) Error!void {
     if (rc >= 0) return;
@@ -82,6 +100,8 @@ fn check(rc: c_int) Error!void {
         1, 13 => error.PermissionDenied, // EPERM, EACCES
         32 => error.Revoked, // EPIPE
         22 => error.InvalidArgument, // EINVAL
+        110 => error.TimedOut, // ETIMEDOUT
+        71 => error.BadReply, // EPROTO
         else => error.Failed,
     };
 }
@@ -139,6 +159,14 @@ pub const Sandbox = struct {
     pub fn recv(sock: c_int) Error!Sandbox {
         var raw: ?*RawSandbox = null;
         try check(pbas_recv(sock, &raw));
+        return .{ .raw = raw.? };
+    }
+
+    /// Start untrusted code as an isolated event loop. Free it with
+    /// `Worker.deinit` before `deinit`ing the sandbox.
+    pub fn worker(self: Sandbox, argv: [*:null]const ?[*:0]const u8) Error!Worker {
+        var raw: ?*RawWorker = null;
+        try check(pbas_worker_new(self.raw, argv, &raw));
         return .{ .raw = raw.? };
     }
 
@@ -201,6 +229,29 @@ pub const Borrow = struct {
 
     pub fn deinit(self: Borrow) void {
         pbas_borrow_free(self.raw);
+    }
+};
+
+/// Untrusted code serving framed requests. A timeout, a bad reply or a
+/// dead guest kills it; later calls return error.Revoked.
+pub const Worker = struct {
+    raw: *RawWorker,
+
+    /// Free the reply with `Bytes.deinit`.
+    pub fn call(self: Worker, req: []const u8, timeout_ms: u32) Error!Bytes {
+        var b: Bytes = .{ .data = null, .len = 0 };
+        try check(pbas_worker_call(self.raw, req.ptr, req.len, timeout_ms, &b));
+        return b;
+    }
+
+    pub fn stderrTail(self: Worker) []const u8 {
+        var n: usize = 0;
+        const p = pbas_worker_stderr(self.raw, &n) orelse return "";
+        return p[0..n];
+    }
+
+    pub fn deinit(self: Worker) void {
+        pbas_worker_free(self.raw);
     }
 };
 

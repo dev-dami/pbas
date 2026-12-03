@@ -41,6 +41,23 @@ int main(void) {
     CHECK(pbas_run(sb, t, &o));
     pbas_output_free(&o);
 
+    /* A worker: an isolated event loop that upper-cases each request. */
+    const char *guest[] = { "python3", "-c",
+        "import struct,sys\ni,o=sys.stdin.buffer,sys.stdout.buffer\n"
+        "while True:\n h=i.read(4)\n if len(h)<4: break\n"
+        " r=i.read(struct.unpack('<I',h)[0]).upper()\n"
+        " o.write(struct.pack('<I',len(r))+r); o.flush()\n", NULL };
+    pbas_worker *w = NULL;
+    CHECK(pbas_worker_new(sb, guest, &w));
+    EXPECT(pbas_drop(sb) == -EBUSY);
+    pbas_bytes r;
+    for (int k = 0; k < 100; k++) {
+        CHECK(pbas_worker_call(w, (const uint8_t *)"event", 5, 2000, &r));
+        EXPECT(r.len == 5 && memcmp(r.data, "EVENT", 5) == 0);
+        pbas_bytes_free(&r);
+    }
+    pbas_worker_free(w);
+
     /* Move it to ourselves over a socket: the old handle is gone. */
     char id[64];
     snprintf(id, sizeof id, "%s", pbas_id(sb));

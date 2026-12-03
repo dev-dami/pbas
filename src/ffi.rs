@@ -568,3 +568,127 @@ pub extern "C" fn pbas_gc() -> c_int {
         Err(e) => set_error(&e),
     }
 }
+
+// ------------------------------------------------------------- workers
+
+/// An event-loop worker. It counts as a shared borrow of its sandbox:
+/// `pbas_drop` and `pbas_send` return -EBUSY until it is freed.
+pub struct pbas_worker {
+    sb: *const pbas_sandbox,
+    // Borrows the sandbox's `Inner`, which lives in a Box that can't be
+    // freed or moved while this exists (the loan count above).
+    w: crate::Worker<'static>,
+}
+
+/// Bytes owned by pbas. Free with `pbas_bytes_free`.
+#[repr(C)]
+pub struct pbas_bytes {
+    pub data: *mut u8,
+    pub len: usize,
+}
+
+/// Start untrusted code as an isolated event loop. See `Sandbox::worker`.
+#[no_mangle]
+pub extern "C" fn pbas_worker_new(
+    sb: *mut pbas_sandbox,
+    argv: *const *const c_char,
+    out: *mut *mut pbas_worker,
+) -> c_int {
+    if sb.is_null() || out.is_null() {
+        return err(libc::EINVAL, "NULL argument");
+    }
+    let s = unsafe { &*sb };
+    if s.exclusive.load(Ordering::SeqCst) > 0 {
+        return err(libc::EBUSY, "an exclusive loan is out");
+    }
+    guard(|| {
+        let args = argv_of(argv)?;
+        let w = crate::worker::worker(&s.inner, &args)?;
+        // SAFETY: see pbas_worker::w.
+        let w: crate::Worker<'static> = unsafe { std::mem::transmute(w) };
+        s.loans.fetch_add(1, Ordering::SeqCst);
+        unsafe { *out = Box::into_raw(Box::new(pbas_worker { sb, w })) };
+        Ok(())
+    })
+}
+
+/// Send one request and wait up to `timeout_ms` for the reply. On a
+/// timeout (-ETIMEDOUT), a bad reply (-EPROTO) or a dead guest (-EPIPE)
+/// the worker is killed and later calls return -EPIPE.
+#[no_mangle]
+pub extern "C" fn pbas_worker_call(
+    w: *mut pbas_worker,
+    req: *const u8,
+    req_len: usize,
+    timeout_ms: u32,
+    reply: *mut pbas_bytes,
+) -> c_int {
+    if w.is_null() || reply.is_null() || (req.is_null() && req_len > 0) {
+        return err(libc::EINVAL, "NULL argument");
+    }
+    let w = unsafe { &mut *w };
+    let req = if req_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(req, req_len) }
+    };
+    guard(|| {
+        let r =
+            w.w.call(req, std::time::Duration::from_millis(timeout_ms.into()))
+                .map_err(|e| match e.kind() {
+                    io::ErrorKind::UnexpectedEof => {
+                        io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())
+                    }
+                    _ => e,
+                })?;
+        let len = r.len();
+        unsafe {
+            *reply = pbas_bytes {
+                data: Box::into_raw(r.into_boxed_slice()) as *mut u8,
+                len,
+            }
+        };
+        Ok(())
+    })
+}
+
+/// The last 64 KiB the guest wrote to stderr. Valid until the next call on
+/// this worker.
+#[no_mangle]
+pub extern "C" fn pbas_worker_stderr(w: *const pbas_worker, len: *mut usize) -> *const u8 {
+    if w.is_null() {
+        return ptr::null();
+    }
+    let t = unsafe { &*w }.w.stderr_tail();
+    if !len.is_null() {
+        unsafe { *len = t.len() };
+    }
+    t.as_ptr()
+}
+
+/// Kill the worker and everything it started, and end its borrow.
+#[no_mangle]
+pub extern "C" fn pbas_worker_free(w: *mut pbas_worker) {
+    if w.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let w = unsafe { Box::from_raw(w) };
+        let sb = w.sb;
+        drop(w);
+        unsafe { &*sb }.loans.fetch_sub(1, Ordering::SeqCst);
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn pbas_bytes_free(b: *mut pbas_bytes) {
+    if b.is_null() {
+        return;
+    }
+    let b = unsafe { &mut *b };
+    if !b.data.is_null() {
+        drop(unsafe { Box::from_raw(ptr::slice_from_raw_parts_mut(b.data, b.len)) });
+    }
+    b.data = ptr::null_mut();
+    b.len = 0;
+}

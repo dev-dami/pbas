@@ -210,6 +210,8 @@ pool.free(sb);                            // teardown off your path
 borrow checker, so the same rules are checked at run time, like `RefCell`:
 `pbas_send` consumes the handle, and `pbas_run`, `pbas_drop` and `pbas_send`
 return `-EBUSY` while a loan forbids them.
+Workers are there too (`pbas_worker_new`, `pbas_worker_call`); a live worker
+counts as a loan.
 
 ```zig
 const pbas = @import("pbas.zig");

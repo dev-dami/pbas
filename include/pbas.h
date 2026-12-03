@@ -83,6 +83,26 @@ int pbas_borrow_stats(const pbas_borrow *b, pbas_usage *out);
 int pbas_borrow_run(pbas_borrow *b, const char *const *argv, pbas_output *out);
 void pbas_borrow_free(pbas_borrow *b);
 
+/* Workers: untrusted code as an isolated event loop. The guest reads
+ * frames (u32 little-endian length, then bytes) on stdin and writes one
+ * framed reply per request to stdout. A worker is a shared borrow of its
+ * sandbox: pbas_drop and pbas_send return -EBUSY until it is freed. A
+ * timeout (-ETIMEDOUT), a bad reply (-EPROTO) or a dead guest (-EPIPE)
+ * kills it and everything it started. */
+typedef struct pbas_worker pbas_worker;
+typedef struct pbas_bytes {
+    uint8_t *data;
+    size_t len;
+} pbas_bytes;
+
+int pbas_worker_new(pbas_sandbox *sb, const char *const *argv, pbas_worker **out);
+int pbas_worker_call(pbas_worker *w, const uint8_t *req, size_t req_len,
+                     uint32_t timeout_ms, pbas_bytes *reply);
+/* The last 64 KiB of the guest's stderr; valid until the next call. */
+const uint8_t *pbas_worker_stderr(const pbas_worker *w, size_t *len);
+void pbas_worker_free(pbas_worker *w);
+void pbas_bytes_free(pbas_bytes *b);
+
 int pbas_gc(void);
 
 #ifdef __cplusplus
