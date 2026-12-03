@@ -55,6 +55,11 @@ const char *pbas_last_error(void);
 
 /* Owner */
 int pbas_new(const char *name, const pbas_policy *policy, pbas_sandbox **out);
+/* A sandbox whose workdir is a copy-on-write view of `base` (usually a
+ * repo): it can change any file there, `base` is never modified, and its
+ * writes live in a layer of its own that goes with it. */
+int pbas_new_over(const char *name, const pbas_policy *policy, const char *base,
+                  pbas_sandbox **out);
 int pbas_drop(pbas_sandbox *sb);
 const char *pbas_id(const pbas_sandbox *sb);
 const char *pbas_fingerprint(const pbas_sandbox *sb);

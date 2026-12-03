@@ -53,6 +53,7 @@ const RawBorrow = opaque {};
 extern fn pbas_last_error() [*:0]const u8;
 extern fn pbas_new(name: [*:0]const u8, policy: *const Policy, out: *?*RawSandbox) c_int;
 extern fn pbas_drop(sb: *RawSandbox) c_int;
+extern fn pbas_new_over(name: [*:0]const u8, policy: *const Policy, base: [*:0]const u8, out: *?*RawSandbox) c_int;
 extern fn pbas_id(sb: *const RawSandbox) [*:0]const u8;
 extern fn pbas_fingerprint(sb: *const RawSandbox) [*:0]const u8;
 extern fn pbas_uid(sb: *const RawSandbox) u32;
@@ -118,6 +119,13 @@ pub const Sandbox = struct {
     pub fn init(name: [*:0]const u8, policy: Policy) Error!Sandbox {
         var raw: ?*RawSandbox = null;
         try check(pbas_new(name, &policy, &raw));
+        return .{ .raw = raw.? };
+    }
+
+    /// A sandbox whose workdir is a copy-on-write view of `base`.
+    pub fn initOver(name: [*:0]const u8, policy: Policy, base: [*:0]const u8) Error!Sandbox {
+        var raw: ?*RawSandbox = null;
+        try check(pbas_new_over(name, &policy, base, &raw));
         return .{ .raw = raw.? };
     }
 

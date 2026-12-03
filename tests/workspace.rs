@@ -129,6 +129,11 @@ fn commits_merge_back_as_a_branch() {
     let mut ws = Workspace::<Strict>::open("wm", &base).unwrap();
     assert_eq!(ws.commit("nothing").unwrap(), None);
     sh(&mut ws, "echo fixed > src/lib.rs && echo doc > DOC.md");
+    // git sees only the real changes, not the whole tree as modified.
+    assert_eq!(
+        sh(&mut ws, "git status --porcelain"),
+        " M src/lib.rs\n?? DOC.md"
+    );
     let c = ws.commit("fix lib").unwrap().unwrap();
     let got = ws.merge_into("agent/fix").unwrap();
     assert_eq!(got, c);

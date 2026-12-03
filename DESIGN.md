@@ -128,6 +128,48 @@ Spawning inside a sandbox is vfork-style: init clones commands with
 copied. That matters because init is a fork of the owner and carries its
 address space.
 
+### Workspaces
+
+`Sandbox::over(base)` mounts an overlay on the workdir:
+
+- **lower:** `base`, idmapped so its owner on disk appears as the sandbox's
+  uid. The sandbox can then edit files it doesn't own without a chown,
+  which would copy them.
+- **upper:** `<work root>/.layers/<id>/upper`.
+- **options:** `metacopy=on`, so chmod and rename copy metadata only, and
+  `redirect_dir=on`.
+
+The owner builds it as a detached mount in four steps:
+
+1. `open_tree(OPEN_TREE_CLONE)` clones `base`.
+2. `mount_setattr(MOUNT_ATTR_IDMAP)` idmaps the clone, using a user
+   namespace made by a child that only sits there while its maps are
+   written.
+3. A helper thread attaches the clone in a throwaway mount namespace of
+   its own. overlayfs clones each lower layer, and the kernel only clones
+   attached mounts.
+4. `fsopen`/`fsmount` builds the overlay there.
+
+Init receives one fd and does a single `move_mount` onto its workdir,
+before the Landlock ruleset, so the rules name the overlay. Init stays
+allocation-free.
+
+**Git.** The overlay gives every file a new inode and device, and git
+then distrusts its index and re-hashes the tree. mtime, size and mode
+carry over, so workspace sandboxes get `core.checkStat=minimal` through
+`GIT_CONFIG_*` in their environment. `git status` then costs what it does
+on the host.
+
+**Merge** is a bundle, not a shared object store. The untrusted side runs
+`git bundle create - <base>..HEAD`. The host only parses the result
+(`fetch` with `transfer.fsckObjects`). No host git process ever reads an
+untrusted repo's config or hooks.
+
+The base is live: changing it under running workspaces is allowed by
+overlayfs but makes their view undefined. Point workspaces at a checkout
+you don't touch. One `git worktree` can serve as the base for any number of
+workspaces.
+
 ### The zygote
 
 Forking init straight from the owner copies the owner's page tables, sends

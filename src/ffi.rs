@@ -232,6 +232,31 @@ pub extern "C" fn pbas_new(
     })
 }
 
+/// Like `pbas_new`, with the workdir a copy-on-write view of `base` (a
+/// directory, usually a repo). `base` is never modified; writes land in
+/// the sandbox's own layer, which goes with it. See `Workspace`.
+#[no_mangle]
+pub extern "C" fn pbas_new_over(
+    name: *const c_char,
+    policy: *const pbas_policy,
+    base: *const c_char,
+    out: *mut *mut pbas_sandbox,
+) -> c_int {
+    if name.is_null() || policy.is_null() || base.is_null() || out.is_null() {
+        return err(libc::EINVAL, "NULL argument");
+    }
+    guard(|| {
+        let name = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+        let base = std::path::Path::new(OsStr::from_bytes(
+            unsafe { CStr::from_ptr(base) }.to_bytes(),
+        ));
+        let spec = spec_of(unsafe { &*policy })?;
+        let inner = Inner::create_on(&name, &spec, Some(base))?;
+        unsafe { *out = wrap(inner) };
+        Ok(())
+    })
+}
+
 /// Drop the sandbox: it and everything in it die. Fails with -EBUSY, and
 /// changes nothing, while a loan is out.
 #[no_mangle]

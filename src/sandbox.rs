@@ -419,6 +419,13 @@ impl Inner {
             "LANG=C.UTF-8".to_string(),
         ]
         .into_iter()
+        .chain(
+            mount
+                .is_some()
+                .then(Self::workspace_env)
+                .into_iter()
+                .flatten(),
+        )
         .map(|s| CString::new(s).expect("no NUL in env"))
         .collect();
         let mut envp: Vec<*const libc::c_char> = env.iter().map(|c| c.as_ptr()).collect();
@@ -498,6 +505,23 @@ impl Inner {
             e.kind(),
             format!("sandbox init failed at {what}: {e}"),
         ))
+    }
+
+    /// Git settings for a workspace. The overlay gives every file a new inode
+    /// and device, which makes git distrust its index and re-hash the whole
+    /// tree; mtime, size and mode carry over, so compare only those.
+    fn workspace_env() -> Vec<String> {
+        let kv = [
+            ("core.checkStat", "minimal"),
+            ("core.trustctime", "false"),
+            ("core.untrackedCache", "false"),
+        ];
+        let mut env = vec![format!("GIT_CONFIG_COUNT={}", kv.len())];
+        for (i, (k, v)) in kv.iter().enumerate() {
+            env.push(format!("GIT_CONFIG_KEY_{i}={k}"));
+            env.push(format!("GIT_CONFIG_VALUE_{i}={v}"));
+        }
+        env
     }
 
     /// Trust, then verify: check the kernel built what the spec promises.

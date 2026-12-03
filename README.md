@@ -188,6 +188,37 @@ loop. Give each tenant its own worker or its own sandbox. `Sandbox::spawn`
 is the lower-level piece: it starts any long-lived process and returns its
 stdin, stdout and stderr, and dropping the `Proc` kills its tree.
 
+## Workspaces: many agents on one repo, no copies
+
+`Workspace::open(name, repo)` gives a sandbox a copy-on-write view of a
+repo, so it can read and change every file. The repo itself is never
+modified. Only the files a sandbox writes take space, in a layer that goes
+away with the sandbox; a chmod or a rename copies metadata, not data.
+Spin up fifty agents on one checkout and they share it on disk.
+
+```rust
+use pbas::{Strict, Workspace};
+
+let mut ws = Workspace::<Strict>::open("agent-1", "/srv/repo".as_ref())?;
+ws.run(&["sh", "-c", "cargo fmt && cargo test"])?;   // changes stay in the layer
+println!("{:?}", ws.changes()?);                     // Written, Deleted, Renamed…
+ws.commit("fmt")?;                                   // git, inside the sandbox
+ws.merge_into("agent-1/fmt")?;                       // a branch in /srv/repo
+```
+
+Merging goes through git and never runs host git inside the untrusted
+tree. The sandbox writes a `git bundle` of its new commits, and the host
+fetches it as a branch, with fsck on. After that it's normal git: review,
+merge, rebase. From C or Zig, use `pbas_new_over` / `Sandbox.initOver`.
+
+On a 33,321-file repo ([bench/WORKSPACES.md](bench/WORKSPACES.md)):
+
+| per checkout | time to a usable checkout, ms p50 | disk | remove, ms |
+|---|---|---|---|
+| **pbas `Workspace`** (50 open at once) | 14.5 | 12 KiB after an edit | 227.1 |
+| `git worktree add` (4) | 7953 | 409 MiB | 2517 |
+In a workspace: edit + `git status` 1345 ms p50; `commit` 2318 ms; `merge_into` (bundle, fsck, fetch) 474 ms.
+
 ## Allocate from a pool
 
 `Pool<P>` is an allocator for sandboxes: a free list of fresh ones built
