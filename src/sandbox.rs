@@ -648,7 +648,12 @@ impl AnySandbox {
         &self.inner.id
     }
 
+    pub(crate) fn into_inner(self) -> Inner {
+        self.inner
+    }
+
     /// Name the policy type. Returns `self` back if it doesn't match.
+    #[allow(clippy::result_large_err)] // mirrors Box<dyn Any>::downcast
     pub fn downcast<P: Policy>(self) -> Result<Sandbox<P>, AnySandbox> {
         if self.inner.tag == fingerprint::<P>() {
             Ok(Sandbox {

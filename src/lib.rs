@@ -118,6 +118,7 @@
 
 #![cfg(target_os = "linux")]
 
+pub mod ffi;
 mod init;
 mod landlock;
 mod loan;

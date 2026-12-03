@@ -8,9 +8,17 @@ repository = "https://github.com/dev-dami/pbas"
 keywords = ["sandbox", "isolation", "linux", "cgroups", "landlock"]
 categories = ["os::linux-apis"]
 
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
 [dependencies]
 libc = "0.2"
 
 [[bin]]
 name = "pbas"
 path = "src/bin/pbas.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1
+panic = "unwind"
