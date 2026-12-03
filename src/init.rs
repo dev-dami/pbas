@@ -524,6 +524,10 @@ extern "C" fn child(arg: *mut libc::c_void) -> libc::c_int {
         if job.ruleset >= 0 && crate::landlock::restrict(job.ruleset) != 0 {
             libc::_exit(126);
         }
+        // Last: from here on, the filter applies to every syscall.
+        if crate::seccomp::install() != 0 {
+            libc::_exit(126);
+        }
         libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
         if libc::chdir(cfg.workdir.as_ptr()) != 0 {
             libc::_exit(126);

@@ -544,6 +544,25 @@ impl<P: Policy> Sandbox<P> {
         self.inner.run(argv)
     }
 
+    /// Start a long-lived process and return at once with its stdio. It
+    /// runs in a child cgroup of its own, so dropping the [`Proc`] kills it
+    /// and everything it started. Needs only `&self`: several can run at
+    /// once, and the sandbox can't be dropped or moved while one is alive.
+    ///
+    /// [`Proc`]: crate::Proc
+    pub fn spawn<S: AsRef<OsStr>>(&self, argv: &[S]) -> io::Result<crate::Proc<'_>> {
+        crate::worker::spawn(&self.inner, argv)
+    }
+
+    /// Start untrusted code as an isolated event loop: a [`Worker`] that
+    /// sends it length-framed requests on stdin and reads one framed reply
+    /// per request from stdout, under a deadline and a size cap.
+    ///
+    /// [`Worker`]: crate::Worker
+    pub fn worker<S: AsRef<OsStr>>(&self, argv: &[S]) -> io::Result<crate::Worker<'_>> {
+        crate::worker::worker(&self.inner, argv)
+    }
+
     /// Read memory, pids and CPU use. Needs only `&self`.
     pub fn stats(&self) -> io::Result<Stats> {
         self.inner.stats()
@@ -745,7 +764,7 @@ pub(crate) fn request(fd: RawFd, msg: &[u8], fds: &[RawFd], reply: &mut [u8]) ->
     recv_reply(fd, reply)
 }
 
-fn recv_reply(fd: RawFd, reply: &mut [u8]) -> io::Result<usize> {
+pub(crate) fn recv_reply(fd: RawFd, reply: &mut [u8]) -> io::Result<usize> {
     let mut rfds = [-1; 4];
     let (n, nfds) = sys::recv_msg(fd, reply, &mut rfds).map_err(chan_err)?;
     for f in &rfds[..nfds] {
@@ -762,7 +781,8 @@ fn recv_reply(fd: RawFd, reply: &mut [u8]) -> io::Result<usize> {
 
 /// Run a command over a channel with exec rights: pipes for output, then
 /// the started and exited replies.
-pub(crate) fn run_on<S: AsRef<OsStr>>(fd: RawFd, argv: &[S]) -> io::Result<Output> {
+/// The EXEC request for `argv`.
+pub(crate) fn exec_msg<S: AsRef<OsStr>>(argv: &[S]) -> io::Result<Vec<u8>> {
     if argv.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty argv"));
     }
@@ -781,6 +801,11 @@ pub(crate) fn run_on<S: AsRef<OsStr>>(fd: RawFd, argv: &[S]) -> io::Result<Outpu
     if msg.len() > MAX_MSG {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "argv too long"));
     }
+    Ok(msg)
+}
+
+pub(crate) fn run_on<S: AsRef<OsStr>>(fd: RawFd, argv: &[S]) -> io::Result<Output> {
+    let msg = exec_msg(argv)?;
     let stdin = fs::File::open("/dev/null")?;
     let (out_r, out_w) = sys::pipe()?;
     let (err_r, err_w) = sys::pipe()?;

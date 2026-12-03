@@ -126,8 +126,10 @@ mod policy;
 mod pool;
 mod proto;
 mod sandbox;
+mod seccomp;
 mod sys;
 mod wire;
+mod worker;
 mod zygote;
 
 pub use loan::{Borrow, Exclusive, Lent, Mode, Shared};
@@ -137,3 +139,4 @@ pub use policy::{
 };
 pub use pool::{Pool, PoolStats};
 pub use sandbox::{gc, AnySandbox, Output, Sandbox, Stats};
+pub use worker::{Proc, Worker, MAX_FRAME};
