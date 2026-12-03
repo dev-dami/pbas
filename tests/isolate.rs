@@ -98,6 +98,9 @@ fn worker_freeze_and_thaw_keep_state() {
     assert_eq!(text(w.call(b"x = 41; out = x", T).unwrap()), "41");
     w.freeze().unwrap();
     assert!(w.frozen());
+    // A call thaws it for the call and freezes it back.
+    assert_eq!(text(w.call(b"out = x", T).unwrap()), "41");
+    assert!(w.frozen());
     w.thaw().unwrap();
     assert!(!w.frozen());
     let mut w = w.freeze_when_idle(true);

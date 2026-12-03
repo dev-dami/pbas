@@ -238,6 +238,8 @@ pub struct Worker<'a> {
     max_frame: usize,
     /// Thaw before each call and freeze after it.
     idle_freeze: bool,
+    /// Frozen by [`Worker::freeze`]; `call` thaws it and freezes it back.
+    frozen: bool,
 }
 
 pub(crate) fn worker<'a, S: AsRef<OsStr>>(inner: &'a Inner, argv: &[S]) -> io::Result<Worker<'a>> {
@@ -258,6 +260,7 @@ pub(crate) fn worker<'a, S: AsRef<OsStr>>(inner: &'a Inner, argv: &[S]) -> io::R
         stderr_open: true,
         max_frame: MAX_FRAME,
         idle_freeze: false,
+        frozen: false,
     })
 }
 
@@ -274,6 +277,7 @@ pub(crate) struct Parts {
     pub stderr_open: bool,
     pub max_frame: usize,
     pub idle_freeze: bool,
+    pub frozen: bool,
 }
 
 /// Rebuild a worker on `inner` from handles received from another process.
@@ -311,6 +315,7 @@ pub(crate) fn from_parts(inner: &Inner, p: Parts) -> io::Result<Worker<'_>> {
         stderr_open: p.stderr_open,
         max_frame: p.max_frame,
         idle_freeze: p.idle_freeze,
+        frozen: p.frozen,
     })
 }
 
@@ -335,7 +340,13 @@ impl Worker<'_> {
     pub fn freeze_when_idle(mut self, on: bool) -> Self {
         self.idle_freeze = on;
         if self.proc.is_some() {
-            let r = if on { self.freeze() } else { self.thaw() };
+            let r = if on {
+                self.freeze()
+            } else if self.frozen {
+                self.thaw()
+            } else {
+                Ok(())
+            };
             if r.is_err() {
                 self.kill();
             }
@@ -349,13 +360,19 @@ impl Worker<'_> {
     }
 
     /// Freeze the guest and everything it started. See [`Proc::freeze`].
-    pub fn freeze(&self) -> io::Result<()> {
-        self.proc()?.freeze()
+    /// A later [`call`](Worker::call) thaws it for the call and freezes it
+    /// again.
+    pub fn freeze(&mut self) -> io::Result<()> {
+        self.proc()?.freeze()?;
+        self.frozen = true;
+        Ok(())
     }
 
     /// Thaw the guest. See [`Proc::thaw`].
-    pub fn thaw(&self) -> io::Result<()> {
-        self.proc()?.thaw()
+    pub fn thaw(&mut self) -> io::Result<()> {
+        self.proc()?.thaw()?;
+        self.frozen = false;
+        Ok(())
     }
 
     /// Whether the guest is frozen now.
@@ -396,6 +413,7 @@ impl Worker<'_> {
             stderr_open: self.stderr_open,
             max_frame: self.max_frame,
             idle_freeze: self.idle_freeze,
+            frozen: self.frozen,
         })
     }
 
@@ -423,25 +441,37 @@ impl Worker<'_> {
 
     /// Send one request and wait for its reply, up to `timeout`. A timeout,
     /// an oversized reply or the guest closing stdout kills the worker and
-    /// returns an error; later calls fail at once. With
-    /// [`freeze_when_idle`](Worker::freeze_when_idle) on, the guest is thawed
-    /// first and frozen again before this returns; a failed freeze or thaw
-    /// kills it too, so an idle worker is always frozen or dead.
+    /// returns an error; later calls fail at once. A frozen guest is
+    /// thawed for the call and frozen again before this returns, as is
+    /// every guest with [`freeze_when_idle`](Worker::freeze_when_idle) on.
+    /// A failed freeze or thaw kills it too, so a worker meant to be frozen
+    /// is frozen or dead.
     pub fn call(&mut self, request: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
         if self.proc.is_none() {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "worker is dead"));
         }
-        let r = if self.idle_freeze {
-            self.thaw()
-                .and_then(|()| self.exchange(request, timeout))
-                .and_then(|reply| self.freeze().map(|()| reply))
-        } else {
-            self.exchange(request, timeout)
-        };
+        let refreeze = self.idle_freeze || self.frozen;
+        let r = self.thaw_call(request, timeout, refreeze);
         if r.is_err() {
             self.kill();
         }
         r
+    }
+
+    fn thaw_call(
+        &mut self,
+        request: &[u8],
+        timeout: Duration,
+        refreeze: bool,
+    ) -> io::Result<Vec<u8>> {
+        if self.frozen {
+            self.thaw()?;
+        }
+        let reply = self.exchange(request, timeout)?;
+        if refreeze {
+            self.freeze()?;
+        }
+        Ok(reply)
     }
 
     /// Kill the worker and everything it started.

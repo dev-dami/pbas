@@ -143,13 +143,13 @@ impl<P: Policy> Isolate<P> {
     }
 
     /// Freeze the guest now. It keeps its memory and gets no CPU.
-    pub fn freeze(&self) -> io::Result<()> {
+    pub fn freeze(&mut self) -> io::Result<()> {
         self.worker.freeze()
     }
 
     /// Thaw the guest now. With freezing between calls on, the next call
     /// freezes it again.
-    pub fn thaw(&self) -> io::Result<()> {
+    pub fn thaw(&mut self) -> io::Result<()> {
         self.worker.thaw()
     }
 
@@ -269,7 +269,7 @@ impl<P: Policy> Drop for Isolate<P> {
 }
 
 fn send_parts(p: &Parts, to: &UnixStream) -> io::Result<()> {
-    let flags = [p.idle_freeze as u8, p.stderr_open as u8];
+    let flags = [p.idle_freeze as u8, p.stderr_open as u8, p.frozen as u8];
     wire::send(
         to,
         wire::ISOLATE,
@@ -296,7 +296,7 @@ fn recv_parts(from: &UnixStream) -> io::Result<Parts> {
     if f.len() != 6 || f[0].len() != 1 || f[1].len() != 4 || f[2].len() != 4 || f[3].len() != 8 {
         return Err(bad());
     }
-    if f[4].len() != 2 || f[5].len() > 64 * 1024 {
+    if f[4].len() != 3 || f[5].len() > 64 * 1024 {
         return Err(bad());
     }
     let slot = f[0][0];
@@ -323,6 +323,7 @@ fn recv_parts(from: &UnixStream) -> io::Result<Parts> {
         stderr_open: f[4][1] != 0,
         max_frame: u64::from_le_bytes(mf) as usize,
         idle_freeze: f[4][0] != 0,
+        frozen: f[4][2] != 0,
     })
 }
 
