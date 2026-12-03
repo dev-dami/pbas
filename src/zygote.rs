@@ -102,6 +102,10 @@ fn fork_init(req: &[u8], ctl: RawFd, cgroup: RawFd, mount: RawFd) -> io::Result<
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
     let landlock = next() == b"1";
     let rootfs = next() == b"1";
+    let seccomp: u8 = std::str::from_utf8(next())
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
     let workdir = CString::new(next())?;
     let hostname = next().to_vec();
     let mut env = Vec::new();
@@ -121,6 +125,7 @@ fn fork_init(req: &[u8], ctl: RawFd, cgroup: RawFd, mount: RawFd) -> io::Result<
         workdir: &workdir,
         landlock,
         rootfs,
+        seccomp,
         envp: &envp,
         hostname: &hostname,
         mount,
@@ -139,16 +144,19 @@ pub(crate) fn encode(
     uid: u32,
     landlock: bool,
     rootfs: bool,
+    seccomp: u8,
     workdir: &CStr,
     hostname: &[u8],
     env: &[CString],
 ) -> Vec<u8> {
     let mut m = flags.to_le_bytes().to_vec();
     let uid = uid.to_string();
-    let fields: [&[u8]; 5] = [
+    let seccomp = seccomp.to_string();
+    let fields: [&[u8]; 6] = [
         uid.as_bytes(),
         if landlock { b"1" } else { b"0" },
         if rootfs { b"1" } else { b"0" },
+        seccomp.as_bytes(),
         workdir.to_bytes(),
         hostname,
     ];

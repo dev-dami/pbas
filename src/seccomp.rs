@@ -142,7 +142,12 @@ const X32: usize = 0;
 
 const LEN: usize = 3 + 1 + X32 + 2 * (DENY_COMMON.len() + DENY_ARCH.len()) + 2 + 9 + 5;
 
-const fn build() -> [sock_filter; LEN] {
+/// `install` flag: let `socket(AF_UNIX)` through. For sandboxes from which
+/// no host socket is reachable: a private root (no host socket files) and
+/// a network namespace of their own (no host abstract sockets).
+pub const ALLOW_UNIX: u8 = 0x80;
+
+const fn build(unix: bool) -> [sock_filter; LEN] {
     let mut f = [stmt(RET_K, RET_KILL); LEN];
     let mut i = 0;
     // Native ABI only.
@@ -184,7 +189,7 @@ const fn build() -> [sock_filter; LEN] {
     // netlink beyond NETLINK_ROUTE (glibc's getifaddrs needs that one).
     f[i] = jump(JEQ_K, libc::SYS_socket as u32, 0, 8);
     f[i + 1] = stmt(LD_W_ABS, OFF_ARG0_LO);
-    f[i + 2] = jump(JEQ_K, libc::AF_UNIX as u32, 5, 0);
+    f[i + 2] = jump(JEQ_K, libc::AF_UNIX as u32, if unix { 4 } else { 5 }, 0);
     f[i + 3] = jump(JEQ_K, libc::AF_NETLINK as u32, 0, 3);
     f[i + 4] = stmt(LD_W_ABS, OFF_ARG2_LO);
     f[i + 5] = jump(JEQ_K, libc::NETLINK_ROUTE as u32, 1, 0);
@@ -200,14 +205,20 @@ const fn build() -> [sock_filter; LEN] {
     f
 }
 
-static FILTER: [sock_filter; LEN] = build();
+static FILTER: [sock_filter; LEN] = build(false);
+static FILTER_UNIX: [sock_filter; LEN] = build(true);
 
 /// Install the filter on the calling thread. Needs no_new_privs (or
 /// CAP_SYS_ADMIN). Returns 0 or -1. Allocation-free.
-pub fn install() -> i32 {
+pub fn install(flags: u8) -> i32 {
+    let f = if flags & ALLOW_UNIX != 0 {
+        &FILTER_UNIX
+    } else {
+        &FILTER
+    };
     let prog = libc::sock_fprog {
         len: LEN as u16,
-        filter: FILTER.as_ptr() as *mut sock_filter,
+        filter: f.as_ptr() as *mut sock_filter,
     };
     unsafe {
         libc::prctl(

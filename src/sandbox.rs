@@ -440,6 +440,14 @@ impl Inner {
         .collect();
         let mut envp: Vec<*const libc::c_char> = env.iter().map(|c| c.as_ptr()).collect();
         envp.push(std::ptr::null());
+        // New Unix sockets only where no host socket can be reached: no
+        // host files (private root, and no workspace, whose lower layer is
+        // a host directory) and no host abstract sockets (own netns).
+        let seccomp = if spec.rootfs && spec.new_netns && mount.is_none() {
+            crate::seccomp::ALLOW_UNIX
+        } else {
+            0
+        };
         let cfg = InitCfg {
             ctl: init_end.as_raw_fd(),
             cgroup: cgroup_dir.as_raw_fd(),
@@ -447,6 +455,7 @@ impl Inner {
             workdir: &wd,
             landlock: spec.landlock,
             rootfs: spec.rootfs,
+            seccomp,
             envp: &envp,
             hostname: b"pbas",
             mount: mount.unwrap_or(-1),
@@ -457,7 +466,7 @@ impl Inner {
         if spec.new_netns {
             flags |= libc::CLONE_NEWNET as u64;
         }
-        let req = zygote::encode(flags, uid, spec.landlock, spec.rootfs, &wd, cfg.hostname, &env);
+        let req = zygote::encode(flags, uid, spec.landlock, spec.rootfs, seccomp, &wd, cfg.hostname, &env);
         let (pid, pidfd) =
             match zygote::spawn(&req, init_end.as_raw_fd(), cgroup_dir.as_raw_fd(), mount) {
                 Some(r) => r?,

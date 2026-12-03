@@ -26,6 +26,8 @@ pub struct InitCfg<'a> {
     pub landlock: bool,
     /// Pivot into a private root filesystem (see `rootfs`).
     pub rootfs: bool,
+    /// Flags for `seccomp::install`.
+    pub seccomp: u8,
     /// NULL-terminated `KEY=VALUE` pointers for commands.
     pub envp: &'a [*const libc::c_char],
     pub hostname: &'a [u8],
@@ -566,7 +568,7 @@ extern "C" fn child(arg: *mut libc::c_void) -> libc::c_int {
             libc::_exit(126);
         }
         // Last: from here on, the filter applies to every syscall.
-        if crate::seccomp::install() != 0 {
+        if crate::seccomp::install(cfg.seccomp) != 0 {
             libc::_exit(126);
         }
         libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);

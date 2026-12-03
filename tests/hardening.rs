@@ -111,3 +111,49 @@ fn h1_hostfs_policy_keeps_the_host_view() {
     let mut sb = Sandbox::<Lax>::new("h1lax").unwrap();
     assert_eq!(ok(&mut sb, &format!("cat {}", secret.0)), "host secret");
 }
+
+/// Make, bind and connect a Unix socket in the workdir; print "unix ok" or
+/// the errno of socket(AF_UNIX).
+const UNIX_PROBE: &str = r#"
+import socket, os, errno
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+except OSError as e:
+    print("refused", errno.errorcode[e.errno]); raise SystemExit
+s.bind("s.sock"); s.listen(1)
+c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); c.connect("s.sock")
+a, _ = s.accept(); c.send(b"u"); print("unix ok" if a.recv(1) == b"u" else "unix bad")
+"#;
+
+#[test]
+fn h2_unix_sockets_work_behind_a_private_root_and_netns() {
+    if !root() {
+        return;
+    }
+    let mut sb = Sandbox::<Strict>::new("h2").unwrap();
+    let out = sb.run(&["python3", "-c", UNIX_PROBE]).unwrap();
+    assert_eq!(out.text(), "unix ok", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn h2_unix_sockets_stay_refused_where_host_sockets_are_reachable() {
+    if !root() {
+        return;
+    }
+    // Host network namespace: the host's abstract sockets are reachable.
+    let mut on = Sandbox::<pbas::Online>::new("h2on").unwrap();
+    let out = on.run(&["python3", "-c", UNIX_PROBE]).unwrap();
+    assert_eq!(out.text(), "refused EPERM");
+    // No private root: the host's socket files are reachable.
+    let mut lax = Sandbox::<Lax>::new("h2lax").unwrap();
+    let out = lax.run(&["python3", "-c", UNIX_PROBE]).unwrap();
+    assert_eq!(out.text(), "refused EPERM");
+    // A workspace: its lower layer is a host directory that may hold sockets.
+    let base = std::env::temp_dir().join(format!("pbas-h2-base-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let mut ws = Sandbox::<Strict>::over("h2ws", &base).unwrap();
+    let out = ws.run(&["python3", "-c", UNIX_PROBE]).unwrap();
+    assert_eq!(out.text(), "refused EPERM");
+    drop(ws);
+    let _ = std::fs::remove_dir_all(&base);
+}
