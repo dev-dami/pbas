@@ -466,7 +466,7 @@ impl Inner {
         if spec.new_netns {
             flags |= libc::CLONE_NEWNET as u64;
         }
-        let req = zygote::encode(flags, uid, spec.landlock, spec.rootfs, seccomp, &wd, cfg.hostname, &env);
+        let req = zygote::encode(flags, &cfg, &env);
         let (pid, pidfd) =
             match zygote::spawn(&req, init_end.as_raw_fd(), cgroup_dir.as_raw_fd(), mount) {
                 Some(r) => r?,
