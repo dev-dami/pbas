@@ -179,14 +179,17 @@ fn events_has(cg: &Path, line: &str) -> bool {
 }
 
 /// Write `cgroup.freeze` and wait, up to `wait`, for `cgroup.events` to
-/// report the new state. The kernel signals changes to that file with
-/// `POLLPRI`, so this sleeps instead of spinning.
+/// report the new state. Re-reads the file with a short backoff instead
+/// of polling it: the kernel delays change notifications on one cgroup
+/// file to one per 10 ms, so a freeze right after a thaw would otherwise
+/// wait out that interval.
 pub(crate) fn set_frozen(cg: &Path, on: bool, wait: Duration) -> io::Result<()> {
     fs::write(cg.join("cgroup.freeze"), if on { "1" } else { "0" })?;
     let events = File::open(cg.join("cgroup.events"))?;
     let want = if on { "frozen 1" } else { "frozen 0" };
     let deadline = Instant::now() + wait;
     let mut buf = [0u8; 256];
+    let mut nap = Duration::from_micros(10);
     loop {
         let n = events.read_at(&mut buf, 0)?;
         if String::from_utf8_lossy(&buf[..n])
@@ -195,8 +198,7 @@ pub(crate) fn set_frozen(cg: &Path, on: bool, wait: Duration) -> io::Result<()> 
         {
             return Ok(());
         }
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
+        if Instant::now() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 if on {
@@ -206,10 +208,8 @@ pub(crate) fn set_frozen(cg: &Path, on: bool, wait: Duration) -> io::Result<()> 
                 },
             ));
         }
-        // Re-read at least every 10 ms in case a notification is missed.
-        let mut p = pfd(events.as_raw_fd(), libc::POLLPRI);
-        let ms = left.as_millis().clamp(1, 10) as i32;
-        unsafe { libc::poll(&mut p, 1, ms) };
+        std::thread::sleep(nap);
+        nap = (nap * 2).min(Duration::from_millis(1));
     }
 }
 
