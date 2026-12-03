@@ -1,6 +1,7 @@
 //! The owned sandbox.
 
 use crate::init::{self, InitCfg};
+use crate::layer;
 use crate::policy::{fingerprint, Policy, Spec};
 use crate::proto::*;
 use crate::sys;
@@ -82,6 +83,7 @@ impl Drop for Inner {
         reap(self.pidfd.as_raw_fd(), false);
         remove_cgroup(&self.cgroup, Duration::from_secs(2));
         let _ = fs::remove_dir_all(&self.workdir);
+        let _ = fs::remove_dir_all(layer::dir_of(&work_root(), &self.id));
         release_uid(self.uid);
     }
 }
@@ -169,7 +171,7 @@ fn cgroup_root() -> PathBuf {
         .unwrap_or_else(|| "/sys/fs/cgroup/pbas".into())
 }
 
-fn work_root() -> PathBuf {
+pub(crate) fn work_root() -> PathBuf {
     std::env::var_os("PBAS_WORK_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| "/var/lib/pbas".into())
@@ -324,6 +326,11 @@ fn make_cgroup(id: &str, spec: &Spec) -> io::Result<(PathBuf, OwnedFd)> {
 impl Inner {
     /// Build a sandbox from a runtime spec and start its init.
     pub(crate) fn create(name: &str, spec: &Spec) -> io::Result<Inner> {
+        Self::create_on(name, spec, None)
+    }
+
+    /// Like `create`, with the workdir a copy-on-write view of `base`.
+    pub(crate) fn create_on(name: &str, spec: &Spec, base: Option<&Path>) -> io::Result<Inner> {
         reap_moved();
         let id = new_id(name)?;
         let (cgroup, cgroup_dir) = make_cgroup(&id, spec)?;
@@ -331,6 +338,7 @@ impl Inner {
         let fail = |e: io::Error, cgroup: &Path, workdir: &Path| {
             let _ = fs::remove_dir(cgroup);
             let _ = fs::remove_dir_all(workdir);
+            let _ = fs::remove_dir_all(layer::dir_of(&work_root(), &id));
             e
         };
         let uid = if spec.uid == 0 {
@@ -356,7 +364,23 @@ impl Inner {
         if let Err(e) = prep() {
             return Err(fail(e, &cgroup, &workdir));
         }
-        match Self::start(&id, &cgroup_dir, &workdir, uid, spec) {
+        let mount = match base
+            .map(|b| layer::build(&work_root(), &id, uid, b))
+            .transpose()
+        {
+            Ok(m) => m,
+            Err(e) => return Err(fail(e, &cgroup, &workdir)),
+        };
+        let started = Self::start(
+            &id,
+            &cgroup_dir,
+            &workdir,
+            uid,
+            spec,
+            mount.as_ref().map(|m| m.as_raw_fd()),
+        );
+        drop(mount);
+        match started {
             Ok((ctl, pidfd, pid)) => {
                 let inner = Inner {
                     id,
@@ -382,6 +406,7 @@ impl Inner {
         workdir: &Path,
         uid: u32,
         spec: &Spec,
+        mount: Option<RawFd>,
     ) -> io::Result<(OwnedFd, OwnedFd, libc::pid_t)> {
         let (owner_end, init_end) = sys::seqpacket_pair()?;
         // Everything init reads is allocated now, before the clone.
@@ -406,6 +431,7 @@ impl Inner {
             landlock: spec.landlock,
             envp: &envp,
             hostname: b"pbas",
+            mount: mount.unwrap_or(-1),
         };
         let mut flags =
             (libc::CLONE_NEWPID | libc::CLONE_NEWNS | libc::CLONE_NEWIPC | libc::CLONE_NEWUTS)
@@ -414,19 +440,21 @@ impl Inner {
             flags |= libc::CLONE_NEWNET as u64;
         }
         let req = zygote::encode(flags, uid, spec.landlock, &wd, cfg.hostname, &env);
-        let (pid, pidfd) = match zygote::spawn(&req, init_end.as_raw_fd(), cgroup_dir.as_raw_fd()) {
-            Some(r) => r?,
-            // No zygote in this process: fork init from here.
-            None => {
-                let mut pidfd: RawFd = -1;
-                let pid =
-                    unsafe { sys::clone3(flags, Some(cgroup_dir.as_raw_fd()), Some(&mut pidfd))? };
-                if pid == 0 {
-                    init::run(&cfg);
+        let (pid, pidfd) =
+            match zygote::spawn(&req, init_end.as_raw_fd(), cgroup_dir.as_raw_fd(), mount) {
+                Some(r) => r?,
+                // No zygote in this process: fork init from here.
+                None => {
+                    let mut pidfd: RawFd = -1;
+                    let pid = unsafe {
+                        sys::clone3(flags, Some(cgroup_dir.as_raw_fd()), Some(&mut pidfd))?
+                    };
+                    if pid == 0 {
+                        init::run(&cfg);
+                    }
+                    (pid, unsafe { OwnedFd::from_raw_fd(pidfd) })
                 }
-                (pid, unsafe { OwnedFd::from_raw_fd(pidfd) })
-            }
-        };
+            };
         drop(init_end);
         // Wait for init to report in.
         let mut buf = [0u8; 16];
@@ -460,6 +488,7 @@ impl Inner {
             "mount /proc",
             "Landlock ruleset",
             "signalfd",
+            "workspace mount",
         ]
         .get(stage as usize)
         .copied()
@@ -520,6 +549,19 @@ impl<P: Policy> Sandbox<P> {
     pub fn new(name: &str) -> io::Result<Self> {
         Ok(Sandbox {
             inner: Inner::create(name, &Spec::of::<P>())?,
+            _p: PhantomData,
+        })
+    }
+
+    /// Create a sandbox whose workdir is a copy-on-write view of `base`,
+    /// usually a repo. The sandbox sees and can change every file in it;
+    /// its writes land in a layer of its own and `base` is never modified.
+    /// Many sandboxes over one base share it on disk. See [`Workspace`].
+    ///
+    /// [`Workspace`]: crate::Workspace
+    pub fn over(name: &str, base: &Path) -> io::Result<Self> {
+        Ok(Sandbox {
+            inner: Inner::create_on(name, &Spec::of::<P>(), Some(base))?,
             _p: PhantomData,
         })
     }
@@ -928,7 +970,18 @@ pub fn gc() -> io::Result<usize> {
     if let Ok(entries) = fs::read_dir(work_root()) {
         for e in entries.flatten() {
             if old(&e)
-                && e.file_name() != ".uids"
+                && !e.file_name().to_string_lossy().starts_with('.')
+                && !cgroup_root().join(e.file_name()).exists()
+                && fs::remove_dir_all(e.path()).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    // Workspace layers whose cgroup is already gone.
+    if let Ok(entries) = fs::read_dir(work_root().join(".layers")) {
+        for e in entries.flatten() {
+            if old(&e)
                 && !cgroup_root().join(e.file_name()).exists()
                 && fs::remove_dir_all(e.path()).is_ok()
             {

@@ -61,8 +61,9 @@ fn serve() -> ! {
             // EOF: the owner is gone.
             _ => unsafe { libc::_exit(0) },
         };
-        let (rc, pidfd) = if nfds == 2 && n >= 8 {
-            match fork_init(&buf[..n], fds[0], fds[1]) {
+        let (rc, pidfd) = if (nfds == 2 || nfds == 3) && n >= 8 {
+            let mount = if nfds == 3 { fds[2] } else { -1 };
+            match fork_init(&buf[..n], fds[0], fds[1], mount) {
                 Ok((pid, pidfd)) => (pid, Some(pidfd)),
                 Err(e) => (-e.raw_os_error().unwrap_or(libc::EIO), None),
             }
@@ -83,7 +84,7 @@ fn serve() -> ! {
 }
 
 /// Decode one request and fork its init into the namespaces and cgroup.
-fn fork_init(req: &[u8], ctl: RawFd, cgroup: RawFd) -> io::Result<(i32, OwnedFd)> {
+fn fork_init(req: &[u8], ctl: RawFd, cgroup: RawFd, mount: RawFd) -> io::Result<(i32, OwnedFd)> {
     let flags = u64::from_le_bytes(req[..8].try_into().unwrap_or_default());
     let allowed = (libc::CLONE_NEWPID
         | libc::CLONE_NEWNS
@@ -120,6 +121,7 @@ fn fork_init(req: &[u8], ctl: RawFd, cgroup: RawFd) -> io::Result<(i32, OwnedFd)
         landlock,
         envp: &envp,
         hostname: &hostname,
+        mount,
     };
     let mut pidfd: RawFd = -1;
     let pid = unsafe { sys::clone3(flags, Some(cgroup), Some(&mut pidfd))? };
@@ -202,6 +204,7 @@ pub(crate) fn spawn(
     req: &[u8],
     ctl: RawFd,
     cgroup: RawFd,
+    mount: Option<RawFd>,
 ) -> Option<io::Result<(libc::pid_t, OwnedFd)>> {
     if !available() {
         return None;
@@ -214,13 +217,13 @@ pub(crate) fn spawn(
     for slot in SLOTS.iter().take(max) {
         if let Ok(mut s) = slot.try_lock() {
             if s.ctl.is_some() || !s.broken {
-                return ask(&mut s, req, ctl, cgroup);
+                return ask(&mut s, req, ctl, cgroup, mount);
             }
         }
     }
     let i = NEXT.fetch_add(1, Ordering::Relaxed) % max;
     let mut s = SLOTS[i].lock().ok()?;
-    ask(&mut s, req, ctl, cgroup)
+    ask(&mut s, req, ctl, cgroup, mount)
 }
 
 fn ask(
@@ -228,6 +231,7 @@ fn ask(
     req: &[u8],
     ctl: RawFd,
     cgroup: RawFd,
+    mount: Option<RawFd>,
 ) -> Option<io::Result<(libc::pid_t, OwnedFd)>> {
     if s.ctl.is_none() {
         if s.broken {
@@ -244,8 +248,12 @@ fn ask(
     let z = s.ctl.as_ref()?.as_raw_fd();
     let mut buf = [0u8; 8];
     let mut fds = [-1; 4];
-    let reply =
-        sys::send_msg(z, req, &[ctl, cgroup]).and_then(|_| sys::recv_msg(z, &mut buf, &mut fds));
+    let reply = sys::send_msg(
+        z,
+        req,
+        &[ctl, cgroup, mount.unwrap_or(-1)][..if mount.is_some() { 3 } else { 2 }],
+    )
+    .and_then(|_| sys::recv_msg(z, &mut buf, &mut fds));
     match reply {
         Ok((n, nfds)) if n >= 4 => {
             let rc = i32_le(&buf);

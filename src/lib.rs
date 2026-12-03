@@ -121,6 +121,7 @@
 pub mod ffi;
 mod init;
 mod landlock;
+mod layer;
 mod loan;
 mod policy;
 mod pool;
@@ -130,8 +131,10 @@ mod seccomp;
 mod sys;
 mod wire;
 mod worker;
+mod workspace;
 mod zygote;
 
+pub use layer::Change;
 pub use loan::{Borrow, Exclusive, Lent, Mode, Shared};
 pub use policy::{
     fingerprint, FsMode, HostFs, HostNet, NetMode, NoNet, Offline, Online, Policy, ReadOnlyHost,
@@ -140,3 +143,4 @@ pub use policy::{
 pub use pool::{Pool, PoolStats};
 pub use sandbox::{gc, AnySandbox, Output, Sandbox, Stats};
 pub use worker::{Proc, Worker, MAX_FRAME};
+pub use workspace::Workspace;

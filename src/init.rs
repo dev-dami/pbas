@@ -27,10 +27,13 @@ pub struct InitCfg<'a> {
     /// NULL-terminated `KEY=VALUE` pointers for commands.
     pub envp: &'a [*const libc::c_char],
     pub hostname: &'a [u8],
+    /// A detached workspace mount to put on the workdir, or -1.
+    pub mount: RawFd,
 }
 
 const CTL: RawFd = 3;
 const CGROUP: RawFd = 4;
+const MOUNT: RawFd = 5;
 const PATH_DIRS: [&[u8]; 3] = [b"/usr/local/bin", b"/usr/bin", b"/bin"];
 
 static mut BUF: [u8; MAX_MSG] = [0; MAX_MSG];
@@ -114,7 +117,12 @@ fn reply(fd: RawFd, tag: u8, v: i32) {
 unsafe fn settle_fds(cfg: &InitCfg) {
     let hc = libc::fcntl(cfg.ctl, libc::F_DUPFD, 64);
     let hg = libc::fcntl(cfg.cgroup, libc::F_DUPFD, 64);
-    if hc < 0 || hg < 0 {
+    let hm = if cfg.mount >= 0 {
+        libc::fcntl(cfg.mount, libc::F_DUPFD, 64)
+    } else {
+        0
+    };
+    if hc < 0 || hg < 0 || hm < 0 {
         libc::_exit(1);
     }
     let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR);
@@ -125,7 +133,13 @@ unsafe fn settle_fds(cfg: &InitCfg) {
     }
     libc::dup2(hc, CTL);
     libc::dup2(hg, CGROUP);
-    libc::syscall(libc::SYS_close_range, 5u32, u32::MAX, 0u32);
+    let keep = if cfg.mount >= 0 {
+        libc::dup2(hm, MOUNT);
+        MOUNT + 1
+    } else {
+        MOUNT
+    };
+    libc::syscall(libc::SYS_close_range, keep as u32, u32::MAX, 0u32);
     // Drop the parent's signal handlers and mask: a signal sent to init
     // must not run owner code inside the sandbox.
     let mut empty: libc::sigset_t = std::mem::zeroed();
@@ -164,6 +178,23 @@ pub fn run(cfg: &InitCfg) -> ! {
             fail(2);
         }
         libc::sethostname(cfg.hostname.as_ptr() as *const _, cfg.hostname.len());
+
+        // A workspace: the owner built the overlay; put it on the workdir.
+        // Before the Landlock ruleset, so its rules name the overlay.
+        if cfg.mount >= 0 {
+            if libc::syscall(
+                libc::SYS_move_mount,
+                MOUNT,
+                c"".as_ptr(),
+                libc::AT_FDCWD,
+                cfg.workdir.as_ptr(),
+                crate::layer::MOVE_MOUNT_F_EMPTY_PATH,
+            ) != 0
+            {
+                fail(5);
+            }
+            libc::close(MOUNT);
+        }
 
         let ruleset = if cfg.landlock {
             match crate::landlock::ruleset(cfg.workdir) {
