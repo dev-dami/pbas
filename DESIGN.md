@@ -163,6 +163,39 @@ so stray bytes show up at the next call rather than corrupting it. Any
 breach kills the worker. A warm call is a pipe round trip, about 20-40 µs,
 against 40+ ms to start Python for each event.
 
+### Isolates: freeze between events
+
+An `Isolate` owns a sandbox and a worker on it. The worker borrows the
+sandbox, so the isolate keeps the sandbox in a leaked `Box` at a fixed
+address, holds the worker as `Worker<'static>` (as the C ABI does), and
+drops the worker first. The worker's loan slot has a cgroup of its own,
+`<sandbox>/l<slot>`, so freezing it freezes the guest and its children but
+not init, which keeps serving stats, revocation and the owner channel.
+
+Freeze and thaw write `cgroup.freeze` and wait for `cgroup.events` to say
+`frozen 1` or `frozen 0`, at most 1 s. They re-read the file with a short
+backoff rather than poll it: the kernel delays change notifications on one
+cgroup file to one per 10 ms, which made a freeze right after a thaw cost
+10 ms. The worker remembers that it froze the guest, so `call` thaws it
+and freezes it back; with `freeze_when_idle`, every call does. A failed
+freeze or thaw kills the guest, so an idle isolate is frozen or dead.
+`cgroup.kill` wakes frozen tasks to die, so drop stays instant.
+
+`IsolatePool` is `Pool` with the guest started and optionally warmed by
+one request before the isolate is frozen and queued. `Tenants` maps keys
+to isolates, evicts the least recently used at its cap, and reaps idle
+ones; teardown goes to the pool's reaper thread. Isolation between tenants
+is the sandbox's, not a language runtime's: separate processes, uids,
+namespaces and cgroups.
+
+Moving an isolate sends two messages: an `ISOLATE` message with the
+worker's loan channel, stdin, stdout and stderr, its slot and generation,
+and its state; then the sandbox's ordinary `MOVE`. The sender disarms its
+copy so dropping it doesn't revoke the slot. The receiver checks the
+policy fingerprint as for a sandbox and that the slot's cgroup exists.
+Lending an isolate is left out: a loan must end, and the guest's pipes,
+once handed over, can't be revoked without a proxy that owns them.
+
 ## 7. Threat model, v0.1
 
 Inside: an untrusted command running in the sandbox under its own uid from
@@ -192,9 +225,10 @@ anyone else can write to it).
 2. **Allow-list seccomp** per runtime (Python, Node, a static binary), on top
    of today's deny-list.
 3. **Rootless**: user namespaces and a delegated cgroup subtree.
-4. **Freeze and thaw** as `&mut self` operations (`cgroup.freeze`): Pelican's
-   hibernate. An idle worker could be frozen between events.
+4. **Lend an isolate**: a stdio proxy in the owner, so a borrower's access
+   to the guest can be revoked like any loan.
 5. **`fork()`**: an explicit deep copy of workdir and state, pbas's `Clone`.
 
 Done since v0.1 began: the C ABI and Zig binding, the pool, the zygote,
-the seccomp deny-list, and workers.
+the seccomp deny-list, workers, and isolates (freeze and thaw, pools,
+tenants, moves).
