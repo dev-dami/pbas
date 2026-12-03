@@ -206,6 +206,11 @@ ws.commit("fmt")?;                                   // git, inside the sandbox
 ws.merge_into("agent-1/fmt")?;                       // a branch in /srv/repo
 ```
 
+`ws.fork("agent-2")` starts another workspace from this one's current
+state. Only the diffs are copied, and the two diverge from there. Use it
+to take one repo and spin it into many agents, each picking up where
+another left off.
+
 Merging goes through git and never runs host git inside the untrusted
 tree. The sandbox writes a `git bundle` of its new commits, and the host
 fetches it as a branch, with fsck on. After that it's normal git: review,
