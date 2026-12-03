@@ -291,6 +291,14 @@ fn make_cgroup(id: &str, spec: &Spec) -> io::Result<(PathBuf, OwnedFd)> {
             let _ = fs::write(parent.join("cgroup.subtree_control"), "+memory +pids +cpu");
         }
         let _ = fs::write(root.join("cgroup.subtree_control"), "+memory +pids +cpu");
+        // Revoking a loan and dropping a sandbox kill through cgroup.kill
+        // (Linux 5.14+). Without it they would leave processes running.
+        if !root.join("cgroup.kill").exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "cgroup.kill is missing: pbas needs Linux 5.14 or newer",
+            ));
+        }
         let _ = READY.set(());
     }
     let path = root.join(id);

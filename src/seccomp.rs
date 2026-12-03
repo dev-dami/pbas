@@ -13,7 +13,8 @@
 //!   historically exploitable interfaces.
 //! - Unix sockets made with `socket(AF_UNIX)`. Without them a process can't
 //!   reach world-writable sockets on the host (snapd's was a root exploit)
-//!   or the host's abstract sockets. `socketpair` still works.
+//!   or the host's abstract sockets. `socketpair` still works. Netlink is
+//!   limited to NETLINK_ROUTE.
 //! - ptrace and cross-process memory access, kernel modules, kexec, mount
 //!   APIs, clock setting, and the other admin calls.
 //!
@@ -42,6 +43,7 @@ const RET_ENOSYS: u32 = libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32;
 const OFF_NR: u32 = 0;
 const OFF_ARCH: u32 = 4;
 const OFF_ARG0_LO: u32 = 16;
+const OFF_ARG2_LO: u32 = 32;
 
 #[cfg(target_arch = "x86_64")]
 const AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
@@ -61,8 +63,9 @@ macro_rules! nrs {
     ($($n:ident),* $(,)?) => { [$(libc::$n as u32),*] };
 }
 
-const DENY_COMMON: [u32; 44] = nrs![
+const DENY_COMMON: [u32; 45] = nrs![
     SYS_unshare,
+    SYS_fanotify_init,
     SYS_setns,
     SYS_io_uring_setup,
     SYS_io_uring_enter,
@@ -137,7 +140,7 @@ const X32: usize = 2;
 #[cfg(not(target_arch = "x86_64"))]
 const X32: usize = 0;
 
-const LEN: usize = 3 + 1 + X32 + 2 * (DENY_COMMON.len() + DENY_ARCH.len()) + 2 + 5 + 5;
+const LEN: usize = 3 + 1 + X32 + 2 * (DENY_COMMON.len() + DENY_ARCH.len()) + 2 + 9 + 5;
 
 const fn build() -> [sock_filter; LEN] {
     let mut f = [stmt(RET_K, RET_KILL); LEN];
@@ -177,13 +180,18 @@ const fn build() -> [sock_filter; LEN] {
     // replaces the syscall number in the accumulator with the flags.
     // socket: no AF_UNIX, so no connecting to world-writable sockets on
     // the host (snapd, D-Bus, X11) or abstract ones in a shared network
-    // namespace. socketpair is a separate syscall and stays allowed.
-    f[i] = jump(JEQ_K, libc::SYS_socket as u32, 0, 4);
+    // namespace; socketpair is a separate syscall and stays allowed. No
+    // netlink beyond NETLINK_ROUTE (glibc's getifaddrs needs that one).
+    f[i] = jump(JEQ_K, libc::SYS_socket as u32, 0, 8);
     f[i + 1] = stmt(LD_W_ABS, OFF_ARG0_LO);
-    f[i + 2] = jump(JEQ_K, libc::AF_UNIX as u32, 0, 1);
-    f[i + 3] = stmt(RET_K, RET_EPERM);
-    f[i + 4] = stmt(RET_K, RET_ALLOW);
-    i += 5;
+    f[i + 2] = jump(JEQ_K, libc::AF_UNIX as u32, 5, 0);
+    f[i + 3] = jump(JEQ_K, libc::AF_NETLINK as u32, 0, 3);
+    f[i + 4] = stmt(LD_W_ABS, OFF_ARG2_LO);
+    f[i + 5] = jump(JEQ_K, libc::NETLINK_ROUTE as u32, 1, 0);
+    f[i + 6] = stmt(RET_K, RET_EPERM);
+    f[i + 7] = stmt(RET_K, RET_ALLOW);
+    f[i + 8] = stmt(RET_K, RET_EPERM);
+    i += 9;
     f[i] = jump(JEQ_K, libc::SYS_clone as u32, 0, 3);
     f[i + 1] = stmt(LD_W_ABS, OFF_ARG0_LO);
     f[i + 2] = jump(JSET_K, NS_FLAGS, 0, 1);

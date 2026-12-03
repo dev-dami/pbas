@@ -293,7 +293,7 @@ It refuses:
 - ptrace and cross-process memory access;
 - kernel modules, kexec, the mount APIs, clock setting and other admin
   calls;
-- `socket(AF_UNIX)`.
+- `socket(AF_UNIX)`, and netlink other than NETLINK_ROUTE.
 
 `clone3` returns ENOSYS so runtimes fall back to `clone`, whose flags the
 filter checks. A foreign syscall ABI (x32, i386) kills the process.
@@ -319,8 +319,8 @@ v0.1 is a working prototype, tested on every change:
 - **ownership (15 tests):** isolation, Landlock, per-sandbox uids, drop, owner
   SIGKILL, move between processes, downcast, both loan kinds, revocation,
   stalled borrowers, stale guards, the pool and the zygote;
-- **workers (6 tests):** event-loop workers, deadlines, size caps, `spawn`, and
-  the seccomp filter;
+- **workers (7 tests):** event-loop workers, deadlines, size caps, hostile
+  guests, `spawn`, and the seccomp filter;
 - **compile-fail (6 doc tests)** for the rules the compiler enforces;
 - **C and Zig smoke tests.**
 

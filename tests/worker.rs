@@ -129,6 +129,32 @@ fn a_crashing_guest_is_reported_with_its_stderr() {
 }
 
 #[test]
+fn a_guest_that_closes_stderr_does_not_spin_the_host() {
+    if !root() {
+        return;
+    }
+    let sb = Sandbox::<Strict>::new("wk").unwrap();
+    let guest = format!("import os; os.close(2)\n{GUEST}");
+    let mut w = sb.worker(&["python3", "-c", &guest]).unwrap();
+    assert_eq!(w.call(b"x", T).unwrap(), b"X");
+    let cpu = || {
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut r) };
+        r.ru_utime.tv_sec as f64
+            + r.ru_stime.tv_sec as f64
+            + (r.ru_utime.tv_usec + r.ru_stime.tv_usec) as f64 / 1e6
+    };
+    let c = cpu();
+    assert_eq!(
+        w.call(b"hang", Duration::from_millis(500))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::TimedOut
+    );
+    assert!(cpu() - c < 0.1, "spun {:.2}s of CPU waiting", cpu() - c);
+}
+
+#[test]
 fn spawn_streams_and_dropping_the_proc_kills_its_tree() {
     if !root() {
         return;
@@ -182,12 +208,14 @@ print(errno(435, 0, 0))                # clone3 -> ENOSYS
 print(errno(41, 1, 1, 0))              # socket(AF_UNIX)
 import socket; a, b = socket.socketpair(); a.send(b"p"); print("pair" if b.recv(1) == b"p" else "nopair")
 print(errno(41, 2, 2, 0))              # socket(AF_INET, DGRAM) is fine
+print(errno(41, 16, 3, 4))             # netlink NETLINK_SOCK_DIAG
+print(errno(41, 16, 3, 0))             # netlink NETLINK_ROUTE is fine
 "#;
     let out = sb.run(&["python3", "-c", probe]).unwrap();
     let got = String::from_utf8_lossy(&out.stdout);
     assert_eq!(
         got.split_whitespace().collect::<Vec<_>>(),
-        ["1", "1", "1", "1", "38", "1", "pair", "0"],
+        ["1", "1", "1", "1", "38", "1", "pair", "0", "1", "0"],
         "{got}"
     );
     // Ordinary process work still runs: threads, fork, exec.

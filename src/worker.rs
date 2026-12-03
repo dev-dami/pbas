@@ -156,6 +156,8 @@ pub struct Worker<'a> {
     stdout: File,
     stderr: File,
     tail: Vec<u8>,
+    /// False once the guest closed stderr; it is no longer polled.
+    stderr_open: bool,
     max_frame: usize,
 }
 
@@ -174,6 +176,7 @@ pub(crate) fn worker<'a, S: AsRef<OsStr>>(inner: &'a Inner, argv: &[S]) -> io::R
         stdout,
         stderr,
         tail: Vec::new(),
+        stderr_open: true,
         max_frame: MAX_FRAME,
     })
 }
@@ -265,7 +268,14 @@ impl Worker<'_> {
                     libc::POLLOUT,
                 ),
                 pfd(self.stdout.as_raw_fd(), libc::POLLIN),
-                pfd(self.stderr.as_raw_fd(), libc::POLLIN),
+                pfd(
+                    if self.stderr_open {
+                        self.stderr.as_raw_fd()
+                    } else {
+                        -1
+                    },
+                    libc::POLLIN,
+                ),
             ];
             let ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
             let r = unsafe { libc::poll(pfds.as_mut_ptr(), 3, ms) };
@@ -284,11 +294,18 @@ impl Worker<'_> {
                 }
             }
             if pfds[2].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
-                if let Ok(n) = self.stderr.read(&mut chunk) {
-                    self.tail.extend_from_slice(&chunk[..n]);
-                    if self.tail.len() > STDERR_TAIL {
-                        self.tail.drain(..self.tail.len() - STDERR_TAIL);
+                // A closed stderr stays readable at EOF; stop polling it, or
+                // the loop would spin until the deadline.
+                match self.stderr.read(&mut chunk) {
+                    Ok(0) => self.stderr_open = false,
+                    Ok(n) => {
+                        self.tail.extend_from_slice(&chunk[..n]);
+                        if self.tail.len() > STDERR_TAIL {
+                            self.tail.drain(..self.tail.len() - STDERR_TAIL);
+                        }
                     }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(_) => self.stderr_open = false,
                 }
             }
             if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
