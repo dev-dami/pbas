@@ -445,42 +445,94 @@ unsafe fn spawn(
     }
     argv[argc] = ptr::null();
 
-    let pid = match sys::clone3(0, if cg >= 0 { Some(cg) } else { None }, None) {
-        Ok(p) => p,
-        Err(e) => return -e.raw_os_error().unwrap_or(libc::EAGAIN),
+    // vfork-style: the child shares init's memory (no page-table copy, which
+    // matters because init carries the owner's whole address space) and
+    // init sleeps until it execs or exits, so it runs on a private stack.
+    let mut job = Job {
+        stdio: [stdio[0], stdio[1], stdio[2]],
+        cfg,
+        ruleset,
+        cg,
     };
-    if pid > 0 {
-        return pid;
+    let stack = ptr::addr_of_mut!(STACK) as *mut u8;
+    let top = stack.add(STACK_SIZE) as *mut libc::c_void;
+    let pid = libc::clone(
+        child,
+        top,
+        libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+        &mut job as *mut Job as *mut libc::c_void,
+    );
+    if pid < 0 {
+        return -std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EAGAIN);
     }
-    // The command's process. Still no allocation until execve.
-    for (target, fd) in stdio[..3].iter().enumerate() {
-        libc::dup2(*fd, target as RawFd);
+    pid
+}
+
+struct Job<'a, 'b> {
+    stdio: [RawFd; 3],
+    cfg: &'a InitCfg<'b>,
+    ruleset: RawFd,
+    cg: RawFd,
+}
+
+const STACK_SIZE: usize = 64 * 1024;
+#[repr(C, align(16))]
+struct Stack([u8; STACK_SIZE]);
+static mut STACK: Stack = Stack([0; STACK_SIZE]);
+
+/// The command's process, until execve. It shares init's memory, so it
+/// writes nothing init reads, and never allocates.
+extern "C" fn child(arg: *mut libc::c_void) -> libc::c_int {
+    unsafe {
+        let job = &*(arg as *const Job);
+        let cfg = job.cfg;
+        let argv = &*ptr::addr_of!(ARGV);
+        for (target, fd) in job.stdio.iter().enumerate() {
+            libc::dup2(*fd, target as RawFd);
+        }
+        // Init already reset every disposition; only the mask remains.
+        let mut empty: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut empty);
+        libc::sigprocmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
+        libc::setsid();
+        if job.cg >= 0 {
+            // Join the loan's cgroup ("0" is the writer itself).
+            let f = libc::openat(
+                job.cg,
+                c"cgroup.procs".as_ptr(),
+                libc::O_WRONLY | libc::O_CLOEXEC,
+            );
+            if f < 0 || libc::write(f, b"0".as_ptr() as *const _, 1) != 1 {
+                libc::_exit(126);
+            }
+            libc::close(f);
+        }
+        // Raw syscalls, not glibc's setuid family: glibc applies credential
+        // changes to every thread it knows about, and this process inherited
+        // the parent's thread list without the threads, so it would wait
+        // forever.
+        let (uid, gid) = (cfg.uid as libc::c_long, cfg.uid as libc::c_long);
+        if libc::syscall(libc::SYS_setgroups, 0, ptr::null::<libc::gid_t>()) != 0
+            || libc::syscall(libc::SYS_setresgid, gid, gid, gid) != 0
+            || libc::syscall(libc::SYS_setresuid, uid, uid, uid) != 0
+        {
+            libc::_exit(126);
+        }
+        libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+        if job.ruleset >= 0 && crate::landlock::restrict(job.ruleset) != 0 {
+            libc::_exit(126);
+        }
+        libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
+        if libc::chdir(cfg.workdir.as_ptr()) != 0 {
+            libc::_exit(126);
+        }
+        exec(argv, cfg)
     }
-    let mut empty: libc::sigset_t = std::mem::zeroed();
-    libc::sigemptyset(&mut empty);
-    libc::sigprocmask(libc::SIG_SETMASK, &empty, ptr::null_mut());
-    for sig in 1..32 {
-        libc::signal(sig, libc::SIG_DFL);
-    }
-    libc::setsid();
-    // Raw syscalls, not glibc's setuid family: glibc applies credential
-    // changes to every thread it knows about, and this process inherited the
-    // parent's thread list without the threads, so it would wait forever.
-    let (uid, gid) = (cfg.uid as libc::c_long, cfg.uid as libc::c_long);
-    if libc::syscall(libc::SYS_setgroups, 0, ptr::null::<libc::gid_t>()) != 0
-        || libc::syscall(libc::SYS_setresgid, gid, gid, gid) != 0
-        || libc::syscall(libc::SYS_setresuid, uid, uid, uid) != 0
-    {
-        libc::_exit(126);
-    }
-    libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-    if ruleset >= 0 && crate::landlock::restrict(ruleset) != 0 {
-        libc::_exit(126);
-    }
-    libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, 0u32);
-    if libc::chdir(cfg.workdir.as_ptr()) != 0 {
-        libc::_exit(126);
-    }
+}
+
+unsafe fn exec(argv: &[*const libc::c_char; 257], cfg: &InitCfg) -> libc::c_int {
     let file = CStr::from_ptr(argv[0]).to_bytes();
     if file.contains(&b'/') {
         libc::execve(argv[0], argv.as_ptr(), cfg.envp.as_ptr());

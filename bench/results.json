@@ -1,0 +1,6 @@
+[
+  {"name":"pbas","cold_ms":{"p50":8.041,"p95":21.812,"mean":12.638,"n":40},"warm_ms":{"p50":1.998,"p95":7.728,"mean":3.014,"n":300},"parallel_per_s":166.5,"idle_kib":17.0,"owner_kill":"dies in 53 ms"},
+  {"name":"unshare + nsenter","cold_ms":{"p50":10.883,"p95":22.665,"mean":14.543,"n":40},"warm_ms":{"p50":7.192,"p95":24.657,"mean":10.132,"n":300},"parallel_per_s":113.7,"idle_kib":null,"owner_kill":"dies in 48 ms"},
+  {"name":"systemd-run","cold_ms":{"p50":122.378,"p95":240.269,"mean":135.938,"n":40},"warm_ms":null,"parallel_per_s":11.5,"idle_kib":null,"owner_kill":"dies in 49 ms"},
+  {"name":"podman","cold_ms":{"p50":485.109,"p95":775.640,"mean":533.328,"n":20},"warm_ms":{"p50":301.866,"p95":750.947,"mean":350.968,"n":30},"parallel_per_s":2.1,"idle_kib":2356.8,"owner_kill":"survives (leaks)"}
+]

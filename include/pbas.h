@@ -1,6 +1,6 @@
 /* pbas: process-based allocated sandboxes. C ABI.
  *
- * Link: libpbas.a (or libpbas.so) plus -lpthread -ldl -lm.
+ * Link: libpbas.a (or libpbas.so) plus -lgcc_s -lpthread -ldl -lm.
  *
  * The Rust API's ownership rules hold here, checked at run time:
  *   - pbas_send frees the handle on success; don't use it again.

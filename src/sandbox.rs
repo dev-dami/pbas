@@ -11,7 +11,7 @@ use std::io::{self, Read};
 use std::marker::PhantomData;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,6 +81,7 @@ impl Drop for Inner {
         reap(self.pidfd.as_raw_fd(), false);
         remove_cgroup(&self.cgroup, Duration::from_secs(2));
         let _ = fs::remove_dir_all(&self.workdir);
+        release_uid(self.uid);
     }
 }
 
@@ -102,7 +103,7 @@ fn remove_cgroup(cg: &Path, wait: Duration) -> bool {
         if Instant::now() >= deadline {
             return false;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(1));
     }
 }
 
@@ -172,6 +173,10 @@ fn work_root() -> PathBuf {
 /// Create the work root if needed and refuse one another user could tamper
 /// with: it must be a real directory owned by us, writable by no one else.
 fn check_work_root() -> io::Result<PathBuf> {
+    static CHECKED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(p) = CHECKED.get() {
+        return Ok(p.clone());
+    }
     let root = work_root();
     fs::DirBuilder::new()
         .recursive(true)
@@ -188,6 +193,11 @@ fn check_work_root() -> io::Result<PathBuf> {
             ),
         ));
     }
+    match fs::DirBuilder::new().mode(0o700).create(root.join(".uids")) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let _ = CHECKED.set(root.clone());
     Ok(root)
 }
 
@@ -195,29 +205,41 @@ fn check_work_root() -> io::Result<PathBuf> {
 const UID_BASE: u32 = 0x6000_0000;
 const UID_SPAN: u32 = 1 << 20;
 
-/// A uid no live sandbox uses, so sandboxes can't read each other's
-/// workdirs. Workdirs are owned by their sandbox's uid, so the work root
-/// lists the uids in use.
-fn alloc_uid(seed: &str) -> io::Result<u32> {
-    let used: std::collections::HashSet<u32> = fs::read_dir(work_root())
-        .map(|d| {
-            d.flatten()
-                .filter_map(|e| e.metadata().ok())
-                .map(|m| m.uid())
-                .collect()
-        })
-        .unwrap_or_default();
+/// Reserve a uid no live sandbox uses, so sandboxes can't read each
+/// other's workdirs. A reservation is a file `<work root>/.uids/<uid>`
+/// created with O_EXCL and holding the sandbox id: O(1) and safe across
+/// processes. Drop and gc remove it.
+fn alloc_uid(id: &str) -> io::Result<u32> {
+    let dir = check_work_root()?.join(".uids");
     let mut h: u32 = 0x811c_9dc5;
-    for b in seed.bytes() {
+    for b in id.bytes() {
         h = (h ^ b as u32).wrapping_mul(0x0100_0193);
     }
-    for i in 0..UID_SPAN {
+    for i in 0..4096u32 {
         let uid = UID_BASE + (h.wrapping_add(i.wrapping_mul(2_654_435_761)) % UID_SPAN);
-        if !used.contains(&uid) {
-            return Ok(uid);
+        let path = dir.join(uid.to_string());
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(id.as_bytes())?;
+                return Ok(uid);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
     Err(io::Error::other("no free sandbox uid"))
+}
+
+fn release_uid(uid: u32) {
+    if (UID_BASE..UID_BASE + UID_SPAN).contains(&uid) {
+        let _ = fs::remove_file(work_root().join(".uids").join(uid.to_string()));
+    }
 }
 
 /// Ids are `name-hex`: safe to join onto a root path.
@@ -256,13 +278,16 @@ fn new_id(name: &str) -> io::Result<String> {
 
 fn make_cgroup(id: &str, spec: &Spec) -> io::Result<(PathBuf, OwnedFd)> {
     let root = cgroup_root();
-    if !root.exists() {
+    // Once per process: the root exists and delegates the controllers.
+    static READY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if READY.get().is_none() {
         fs::create_dir_all(&root)?;
+        if let Some(parent) = root.parent() {
+            let _ = fs::write(parent.join("cgroup.subtree_control"), "+memory +pids +cpu");
+        }
+        let _ = fs::write(root.join("cgroup.subtree_control"), "+memory +pids +cpu");
+        let _ = READY.set(());
     }
-    if let Some(parent) = root.parent() {
-        let _ = fs::write(parent.join("cgroup.subtree_control"), "+memory +pids +cpu");
-    }
-    let _ = fs::write(root.join("cgroup.subtree_control"), "+memory +pids +cpu");
     let path = root.join(id);
     fs::create_dir(&path)?;
     let setup = || -> io::Result<()> {
@@ -857,9 +882,21 @@ pub fn gc() -> io::Result<usize> {
     if let Ok(entries) = fs::read_dir(work_root()) {
         for e in entries.flatten() {
             if old(&e)
+                && e.file_name() != ".uids"
                 && !cgroup_root().join(e.file_name()).exists()
                 && fs::remove_dir_all(e.path()).is_ok()
             {
+                removed += 1;
+            }
+        }
+    }
+    // uid reservations whose sandbox is gone.
+    if let Ok(entries) = fs::read_dir(work_root().join(".uids")) {
+        for e in entries.flatten() {
+            let id = fs::read_to_string(e.path()).unwrap_or_default();
+            let live = valid_id(&id)
+                && (cgroup_root().join(&id).exists() || work_root().join(&id).exists());
+            if old(&e) && !live && fs::remove_file(e.path()).is_ok() {
                 removed += 1;
             }
         }
