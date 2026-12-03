@@ -10,6 +10,8 @@ use std::os::unix::net::UnixStream;
 
 pub const MOVE: u8 = b'M';
 pub const LOAN: u8 = b'L';
+/// A moved isolate's worker handles; a `MOVE` of its sandbox follows.
+pub const ISOLATE: u8 = b'I';
 const MAGIC: &[u8; 4] = b"PBAS";
 const VERSION: u8 = 1;
 const HEADER: usize = 10;
@@ -66,11 +68,17 @@ pub fn recv(
         return Err(bad("not a pbas message"));
     }
     if buf[5] != kind {
-        return Err(bad(if kind == MOVE {
-            "expected a moved sandbox, got a loan"
-        } else {
-            "expected a loan, got a moved sandbox"
-        }));
+        let name = |k: u8| match k {
+            MOVE => "a moved sandbox",
+            LOAN => "a loan",
+            ISOLATE => "a moved isolate",
+            _ => "an unknown message",
+        };
+        return Err(bad(&format!(
+            "expected {}, got {}",
+            name(kind),
+            name(buf[5])
+        )));
     }
     if fds.len() != want_fds {
         return Err(bad("wrong number of handles"));

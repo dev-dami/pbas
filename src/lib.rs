@@ -120,6 +120,7 @@
 
 pub mod ffi;
 mod init;
+mod isolate;
 mod landlock;
 mod loan;
 mod policy;
@@ -132,6 +133,7 @@ mod wire;
 mod worker;
 mod zygote;
 
+pub use isolate::{Isolate, IsolatePool, Tenants};
 pub use loan::{Borrow, Exclusive, Lent, Mode, Shared};
 pub use policy::{
     fingerprint, FsMode, HostFs, HostNet, NetMode, NoNet, Offline, Online, Policy, ReadOnlyHost,

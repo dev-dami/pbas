@@ -23,9 +23,11 @@ use crate::proto::*;
 use crate::sandbox::{exec_msg, gone, recv_reply, Inner};
 use crate::sys;
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,8 @@ pub struct Proc<'a> {
     ctl: &'a Mutex<Option<OwnedFd>>,
     loan: Option<LoanId>,
     chan: OwnedFd,
+    /// The loan slot's own cgroup, `<sandbox cgroup>/l<slot>`.
+    cg: PathBuf,
     pid: i32,
     status: Option<i32>,
     /// Write end of the process's stdin. `None` once taken or closed.
@@ -53,6 +57,7 @@ pub(crate) fn spawn<'a, S: AsRef<OsStr>>(inner: &'a Inner, argv: &[S]) -> io::Re
         ctl: &inner.ctl,
         loan: Some(id),
         chan,
+        cg: inner.cgroup.join(format!("l{}", id.slot)),
         pid: 0,
         status: None,
         stdin: None,
@@ -118,9 +123,39 @@ impl Proc<'_> {
         Ok(self.status)
     }
 
-    /// Kill the process and everything it started.
+    /// Kill the process and everything it started. Works on a frozen
+    /// process too: `cgroup.kill` wakes frozen tasks to die.
     pub fn kill(mut self) {
         self.end();
+    }
+
+    /// Freeze the process and everything it started, keeping all their
+    /// memory: they get no CPU until [`thaw`](Proc::thaw). Returns once
+    /// the kernel reports the slot's cgroup frozen (at most 1 s).
+    pub fn freeze(&self) -> io::Result<()> {
+        set_frozen(&self.cg, true, FREEZE_WAIT)
+    }
+
+    /// Undo [`freeze`](Proc::freeze). Returns once the kernel reports the
+    /// cgroup thawed.
+    pub fn thaw(&self) -> io::Result<()> {
+        set_frozen(&self.cg, false, FREEZE_WAIT)
+    }
+
+    /// Whether the kernel reports the process's cgroup frozen.
+    pub fn frozen(&self) -> bool {
+        events_has(&self.cg, "frozen 1")
+    }
+
+    /// The process's own cgroup: a child of the sandbox's.
+    pub fn cgroup(&self) -> &Path {
+        &self.cg
+    }
+
+    /// Forget the slot without revoking it, after its handles were moved
+    /// to another process: dropping this copy must not kill it.
+    pub(crate) fn disarm(&mut self) {
+        self.loan = None;
     }
 
     fn end(&mut self) {
@@ -133,6 +168,48 @@ impl Proc<'_> {
 impl Drop for Proc<'_> {
     fn drop(&mut self) {
         self.end();
+    }
+}
+
+/// Longest a freeze or thaw may take before it counts as failed.
+const FREEZE_WAIT: Duration = Duration::from_secs(1);
+
+fn events_has(cg: &Path, line: &str) -> bool {
+    fs::read_to_string(cg.join("cgroup.events")).is_ok_and(|t| t.lines().any(|l| l == line))
+}
+
+/// Write `cgroup.freeze` and wait, up to `wait`, for `cgroup.events` to
+/// report the new state. The kernel signals changes to that file with
+/// `POLLPRI`, so this sleeps instead of spinning.
+pub(crate) fn set_frozen(cg: &Path, on: bool, wait: Duration) -> io::Result<()> {
+    fs::write(cg.join("cgroup.freeze"), if on { "1" } else { "0" })?;
+    let events = File::open(cg.join("cgroup.events"))?;
+    let want = if on { "frozen 1" } else { "frozen 0" };
+    let deadline = Instant::now() + wait;
+    let mut buf = [0u8; 256];
+    loop {
+        let n = events.read_at(&mut buf, 0)?;
+        if String::from_utf8_lossy(&buf[..n])
+            .lines()
+            .any(|l| l == want)
+        {
+            return Ok(());
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                if on {
+                    "cgroup did not freeze"
+                } else {
+                    "cgroup did not thaw"
+                },
+            ));
+        }
+        // Re-read at least every 10 ms in case a notification is missed.
+        let mut p = pfd(events.as_raw_fd(), libc::POLLPRI);
+        let ms = left.as_millis().clamp(1, 10) as i32;
+        unsafe { libc::poll(&mut p, 1, ms) };
     }
 }
 
@@ -159,6 +236,8 @@ pub struct Worker<'a> {
     /// False once the guest closed stderr; it is no longer polled.
     stderr_open: bool,
     max_frame: usize,
+    /// Thaw before each call and freeze after it.
+    idle_freeze: bool,
 }
 
 pub(crate) fn worker<'a, S: AsRef<OsStr>>(inner: &'a Inner, argv: &[S]) -> io::Result<Worker<'a>> {
@@ -178,6 +257,60 @@ pub(crate) fn worker<'a, S: AsRef<OsStr>>(inner: &'a Inner, argv: &[S]) -> io::R
         tail: Vec::new(),
         stderr_open: true,
         max_frame: MAX_FRAME,
+        idle_freeze: false,
+    })
+}
+
+/// The handles that make up a worker, for moving it to another process.
+pub(crate) struct Parts {
+    pub slot: u8,
+    pub gen: u32,
+    pub pid: i32,
+    pub chan: OwnedFd,
+    pub stdin: OwnedFd,
+    pub stdout: OwnedFd,
+    pub stderr: OwnedFd,
+    pub tail: Vec<u8>,
+    pub stderr_open: bool,
+    pub max_frame: usize,
+    pub idle_freeze: bool,
+}
+
+/// Rebuild a worker on `inner` from handles received from another process.
+pub(crate) fn from_parts(inner: &Inner, p: Parts) -> io::Result<Worker<'_>> {
+    let cg = inner.cgroup.join(format!("l{}", p.slot));
+    if !cg.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "worker slot has no cgroup in this sandbox",
+        ));
+    }
+    let proc = Proc {
+        ctl: &inner.ctl,
+        loan: Some(LoanId {
+            slot: p.slot,
+            gen: p.gen,
+        }),
+        chan: p.chan,
+        cg,
+        pid: p.pid,
+        status: None,
+        stdin: None,
+        stdout: None,
+        stderr: None,
+    };
+    for f in [&p.stdin, &p.stdout, &p.stderr] {
+        nonblocking(f.as_raw_fd())?;
+    }
+    Ok(Worker {
+        proc: Some(proc),
+        stdin: File::from(p.stdin),
+        stdout: File::from(p.stdout),
+        stderr: File::from(p.stderr),
+        tail: p.tail,
+        stderr_open: p.stderr_open,
+        max_frame: p.max_frame,
+        idle_freeze: p.idle_freeze,
     })
 }
 
@@ -196,6 +329,85 @@ impl Worker<'_> {
         self
     }
 
+    /// Keep the guest frozen between calls: thaw it at the start of each
+    /// [`call`](Worker::call) and freeze it again after. An idle guest then
+    /// uses no CPU at all and keeps its memory. Freezes at once if on.
+    pub fn freeze_when_idle(mut self, on: bool) -> Self {
+        self.idle_freeze = on;
+        if self.proc.is_some() {
+            let r = if on { self.freeze() } else { self.thaw() };
+            if r.is_err() {
+                self.kill();
+            }
+        }
+        self
+    }
+
+    /// Whether [`freeze_when_idle`](Worker::freeze_when_idle) is on.
+    pub fn freezes_when_idle(&self) -> bool {
+        self.idle_freeze
+    }
+
+    /// Freeze the guest and everything it started. See [`Proc::freeze`].
+    pub fn freeze(&self) -> io::Result<()> {
+        self.proc()?.freeze()
+    }
+
+    /// Thaw the guest. See [`Proc::thaw`].
+    pub fn thaw(&self) -> io::Result<()> {
+        self.proc()?.thaw()
+    }
+
+    /// Whether the guest is frozen now.
+    pub fn frozen(&self) -> bool {
+        self.proc.as_ref().is_some_and(|p| p.frozen())
+    }
+
+    /// The guest's own cgroup, `None` once it is dead.
+    pub fn cgroup(&self) -> Option<&Path> {
+        self.proc.as_ref().map(|p| p.cgroup())
+    }
+
+    /// The guest's pid inside the sandbox, `None` once it is dead.
+    pub fn pid(&self) -> Option<i32> {
+        self.proc.as_ref().map(|p| p.pid())
+    }
+
+    fn proc(&self) -> io::Result<&Proc<'_>> {
+        self.proc
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "worker is dead"))
+    }
+
+    /// Duplicate the handles that make up this worker, for moving it. The
+    /// caller [`disarm`](Worker::disarm)s it once they are sent.
+    pub(crate) fn parts(&self) -> io::Result<Parts> {
+        let p = self.proc()?;
+        let id = p.loan.ok_or_else(gone)?;
+        Ok(Parts {
+            slot: id.slot,
+            gen: id.gen,
+            pid: p.pid,
+            chan: p.chan.try_clone()?,
+            stdin: OwnedFd::from(self.stdin.try_clone()?),
+            stdout: OwnedFd::from(self.stdout.try_clone()?),
+            stderr: OwnedFd::from(self.stderr.try_clone()?),
+            tail: self.tail.clone(),
+            stderr_open: self.stderr_open,
+            max_frame: self.max_frame,
+            idle_freeze: self.idle_freeze,
+        })
+    }
+
+    /// Drop this copy without killing the guest: its handles now live in
+    /// another process.
+    pub(crate) fn disarm(&mut self) {
+        if let Some(p) = self.proc.as_mut() {
+            p.disarm();
+        }
+        self.proc = None;
+    }
+
     /// Whether the worker is still running and usable.
     pub fn alive(&mut self) -> bool {
         match self.proc.as_mut() {
@@ -211,12 +423,21 @@ impl Worker<'_> {
 
     /// Send one request and wait for its reply, up to `timeout`. A timeout,
     /// an oversized reply or the guest closing stdout kills the worker and
-    /// returns an error; later calls fail at once.
+    /// returns an error; later calls fail at once. With
+    /// [`freeze_when_idle`](Worker::freeze_when_idle) on, the guest is thawed
+    /// first and frozen again before this returns; a failed freeze or thaw
+    /// kills it too, so an idle worker is always frozen or dead.
     pub fn call(&mut self, request: &[u8], timeout: Duration) -> io::Result<Vec<u8>> {
         if self.proc.is_none() {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "worker is dead"));
         }
-        let r = self.exchange(request, timeout);
+        let r = if self.idle_freeze {
+            self.thaw()
+                .and_then(|()| self.exchange(request, timeout))
+                .and_then(|reply| self.freeze().map(|()| reply))
+        } else {
+            self.exchange(request, timeout)
+        };
         if r.is_err() {
             self.kill();
         }
