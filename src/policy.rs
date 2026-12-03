@@ -46,6 +46,9 @@ pub trait FsMode: sealed::Sealed + 'static {
     const NAME: &'static str;
     /// Whether a Landlock ruleset confines writes to the sandbox workdir.
     const LANDLOCK: bool;
+    /// Whether the sandbox gets a private root filesystem (`pivot_root`
+    /// into a minimal read-only view of the host's system directories).
+    const PRIVATE_ROOT: bool;
 }
 
 /// Landlock: the host filesystem is read and execute only; writes go to the
@@ -59,10 +62,12 @@ impl sealed::Sealed for HostFs {}
 impl FsMode for WorkdirOnly {
     const NAME: &'static str = "workdir";
     const LANDLOCK: bool = true;
+    const PRIVATE_ROOT: bool = true;
 }
 impl FsMode for HostFs {
     const NAME: &'static str = "hostfs";
     const LANDLOCK: bool = false;
+    const PRIVATE_ROOT: bool = false;
 }
 
 /// How a sandbox is built. Every sandbox, whatever its policy, gets its own
@@ -116,6 +121,7 @@ pub(crate) struct Spec {
     pub name: String,
     pub new_netns: bool,
     pub landlock: bool,
+    pub rootfs: bool,
     pub memory_max: u64,
     pub pids_max: u32,
     pub cpu_max: f64,
@@ -128,6 +134,7 @@ impl Spec {
             name: P::NAME.to_string(),
             new_netns: <P::Net as NetMode>::NEW_NETNS,
             landlock: <P::Fs as FsMode>::LANDLOCK,
+            rootfs: <P::Fs as FsMode>::PRIVATE_ROOT,
             memory_max: P::MEMORY_MAX,
             pids_max: P::PIDS_MAX,
             cpu_max: P::CPU_MAX,

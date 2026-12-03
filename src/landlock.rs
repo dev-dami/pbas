@@ -66,7 +66,8 @@ unsafe fn add(ruleset: RawFd, path: &CStr, access: u64) -> bool {
 }
 
 /// Build the ruleset. Returns its fd, or None if Landlock is unavailable.
-pub unsafe fn ruleset(workdir: &CStr) -> Option<RawFd> {
+/// With a private root, its `/tmp` is the sandbox's own and writable too.
+pub unsafe fn ruleset(workdir: &CStr, private_tmp: bool) -> Option<RawFd> {
     let abi = libc::syscall(
         SYS_CREATE_RULESET,
         ptr::null::<RulesetAttr>(),
@@ -97,7 +98,8 @@ pub unsafe fn ruleset(workdir: &CStr) -> Option<RawFd> {
             c"/dev/null",
             file_rights & (READ_FILE | WRITE_FILE | TRUNCATE),
         )
-        && add(fd, workdir, all);
+        && add(fd, workdir, all)
+        && (!private_tmp || add(fd, c"/tmp", all));
     if ok {
         Some(fd)
     } else {

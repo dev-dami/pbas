@@ -446,6 +446,7 @@ impl Inner {
             uid,
             workdir: &wd,
             landlock: spec.landlock,
+            rootfs: spec.rootfs,
             envp: &envp,
             hostname: b"pbas",
             mount: mount.unwrap_or(-1),
@@ -456,7 +457,7 @@ impl Inner {
         if spec.new_netns {
             flags |= libc::CLONE_NEWNET as u64;
         }
-        let req = zygote::encode(flags, uid, spec.landlock, &wd, cfg.hostname, &env);
+        let req = zygote::encode(flags, uid, spec.landlock, spec.rootfs, &wd, cfg.hostname, &env);
         let (pid, pidfd) =
             match zygote::spawn(&req, init_end.as_raw_fd(), cgroup_dir.as_raw_fd(), mount) {
                 Some(r) => r?,
@@ -506,6 +507,7 @@ impl Inner {
             "Landlock ruleset",
             "signalfd",
             "workspace mount",
+            "private root",
         ]
         .get(stage as usize)
         .copied()

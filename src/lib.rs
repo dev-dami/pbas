@@ -122,6 +122,7 @@ pub mod ffi;
 mod init;
 mod isolate;
 mod landlock;
+mod rootfs;
 mod layer;
 mod loan;
 mod policy;

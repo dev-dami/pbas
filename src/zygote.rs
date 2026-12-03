@@ -101,6 +101,7 @@ fn fork_init(req: &[u8], ctl: RawFd, cgroup: RawFd, mount: RawFd) -> io::Result<
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| io::Error::from_raw_os_error(libc::EINVAL))?;
     let landlock = next() == b"1";
+    let rootfs = next() == b"1";
     let workdir = CString::new(next())?;
     let hostname = next().to_vec();
     let mut env = Vec::new();
@@ -119,6 +120,7 @@ fn fork_init(req: &[u8], ctl: RawFd, cgroup: RawFd, mount: RawFd) -> io::Result<
         uid,
         workdir: &workdir,
         landlock,
+        rootfs,
         envp: &envp,
         hostname: &hostname,
         mount,
@@ -136,15 +138,17 @@ pub(crate) fn encode(
     flags: u64,
     uid: u32,
     landlock: bool,
+    rootfs: bool,
     workdir: &CStr,
     hostname: &[u8],
     env: &[CString],
 ) -> Vec<u8> {
     let mut m = flags.to_le_bytes().to_vec();
     let uid = uid.to_string();
-    let fields: [&[u8]; 4] = [
+    let fields: [&[u8]; 5] = [
         uid.as_bytes(),
         if landlock { b"1" } else { b"0" },
+        if rootfs { b"1" } else { b"0" },
         workdir.to_bytes(),
         hostname,
     ];

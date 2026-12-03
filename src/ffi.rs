@@ -150,6 +150,7 @@ fn spec_of(p: &pbas_policy) -> io::Result<Spec> {
         name,
         new_netns: p.offline,
         landlock: p.readonly_host,
+        rootfs: p.readonly_host,
         memory_max: if p.memory_max == 0 {
             512 << 20
         } else {
