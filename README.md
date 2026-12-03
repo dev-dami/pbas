@@ -102,7 +102,7 @@ struct Tests;
 impl Policy for Tests {
     const NAME: &'static str = "tests";
     type Net = NoNet;          // own empty network namespace
-    type Fs = WorkdirOnly;     // Landlock: host read-only, writes in the workdir
+    type Fs = WorkdirOnly;     // private root, Landlock: writes in the workdir and own /tmp
     const MEMORY_MAX: u64 = 1 << 30;
     const CPU_MAX: f64 = 2.0;
 }
@@ -111,13 +111,13 @@ impl Policy for Tests {
 | Trait | Holds when | Means |
 |---|---|---|
 | `Offline` | `Net = NoNet` | no network: an empty network namespace |
-| `ReadOnlyHost` | `Fs = WorkdirOnly` | writes only in the sandbox workdir and `/dev/null` |
+| `ReadOnlyHost` | `Fs = WorkdirOnly` | a private root: the host's system dirs read-only, nothing else of the host visible; writes only in the workdir and the sandbox's own `/tmp` and `/dev/shm` |
 | `Untrusted` | both | safe to hand secrets or hostile input |
 
 Every sandbox, whatever its policy, gets its own pid, mount, IPC and UTS
 namespaces, its own cgroup with memory, pids and CPU limits (swap off), its
-own unprivileged uid (so sandboxes can't read each other's files), and
-`no_new_privs`. Built in: `Strict` (offline,
+own unprivileged uid (so sandboxes can't read each other's files),
+`no_new_privs` and a seccomp allow-list (`Policy::SECCOMP`). Built in: `Strict` (offline,
 read-only host) and `Online` (host network, read-only host).
 
 ## Move a sandbox to another process
@@ -359,37 +359,61 @@ memory prepared before the clone and raw syscalls only. The details are in
 
 ## Security
 
-pbas uses Linux namespaces, cgroup v2, a uid of its own per sandbox,
-Landlock, `no_new_privs` and a seccomp filter. Sandboxes share the host
-kernel. It is not a microVM.
+pbas uses Linux namespaces, cgroup v2, a uid of its own per sandbox, a
+private root filesystem, Landlock, `no_new_privs` and a seccomp filter.
+Sandboxes share the host kernel. It is not a microVM.
 
-The seccomp filter (`src/seccomp.rs`) is what makes pbas fit for code
-nobody has reviewed. It shrinks the kernel interface that code can reach.
-It refuses:
+**Private root.** `WorkdirOnly` policies (`Strict`, `Online`) `pivot_root`
+into a fresh tmpfs root (`src/rootfs.rs`): read-only binds of the host's
+`/usr`, `/bin`, `/sbin` and `/lib*`, a short allow-list of `/etc` files
+(dynamic linker, name resolution, time zone, certificates), `/dev` with
+only `null`, `zero`, `full`, `urandom` and `tty`, a fresh `/proc`, private
+tmpfs mounts on `/tmp` and `/dev/shm`, and the workdir or workspace overlay
+read-write at its host path. The root itself is read-only. World-readable
+host files outside that view (`/home`, `/run`, the host's `/tmp`, other
+sandboxes' workdirs) can't be read. `HostFs` policies keep the host view.
+
+**Seccomp** (`src/seccomp.rs`) shrinks the kernel interface that code
+nobody has reviewed can reach. Every profile refuses, with EPERM:
 
 - new namespaces, so no user namespace;
 - io_uring, bpf, perf_event_open, userfaultfd and keyrings;
 - ptrace and cross-process memory access;
 - kernel modules, kexec, the mount APIs, clock setting and other admin
   calls;
-- `socket(AF_UNIX)`, and netlink other than NETLINK_ROUTE.
+- netlink other than NETLINK_ROUTE, and `socket(AF_UNIX)` wherever a host
+  socket could be reached (see below).
 
 `clone3` returns ENOSYS so runtimes fall back to `clone`, whose flags the
 filter checks. A foreign syscall ABI (x32, i386) kills the process.
 
-Know what v0.1 does not do yet:
+On top of those rules the default profile is an **allow-list**:
+`Policy::SECCOMP` is `Profile::AllowList(Runtime::Any)`, and any call not
+on the list gets ENOSYS. `Runtime::Shell`, `Runtime::Python` and
+`Runtime::Node` cut it further (the lists come from tracing each runtime);
+`Profile::DenyList` is v0.1's filter. The C ABI uses the default.
 
-- **No private root filesystem.** Commands see the host filesystem, read-only
-  under `WorkdirOnly`, and can read whatever is world-readable to their uid. Pelican's
-  images will supply the rootfs (`pivot_root`).
-- **Unix sockets inherited or made with `socketpair` work.** Only new
-  `AF_UNIX` sockets are refused, so a guest can't reach host sockets.
-- **The seccomp filter is a deny-list.** It blocks the known-dangerous
-  calls; an allow-list per runtime would be tighter.
-- **Needs root.** Rootless mode through user namespaces is planned.
-- **`fork` without `exec` copies the owner channel.** Two processes would
-  then hold it, and the sandbox lives until both drop it. It is `CLOEXEC`,
-  so `Command` and `posix_spawn` are safe. This is pbas's `unsafe` edge.
+**Unix sockets.** New `AF_UNIX` sockets are allowed only in a sandbox with
+a private root, its own network namespace and no workspace overlay: no
+host socket file and no host abstract socket is reachable from there.
+`Online` (host abstract sockets), `HostFs` (host socket files) and
+workspaces (the overlay's lower layer is a host directory) keep refusing
+them. `socketpair` and inherited sockets work everywhere.
+
+**Fork without exec.** The owner channel is `CLOEXEC`, and a
+`pthread_atfork` handler points it at `/dev/null` in any forked child, so
+a fork never copies ownership: the sandbox still dies with its real
+owner. A sandbox value copied into another process by a fork never tears
+the sandbox down. A raw `clone` that skips glibc's handlers can still
+keep the channel open until it exits or execs, never longer.
+
+Know what this version does not do yet:
+
+- **Needs root.** Rootless mode through user namespaces is designed
+  ([DESIGN.md](DESIGN.md#8-next)) but not built.
+- **`/usr`, `/bin`, `/lib*` and the `/etc` allow-list are the host's.**
+  They are read-only, but a guest can read anything world-readable in
+  them. Pelican's images will supply the root instead.
 
 ## Status
 
@@ -406,12 +430,20 @@ v0.1 is a working prototype, tested on every change:
 - **workspaces (5 tests):** copy-on-write views that never touch the base
   repo, independent workspaces on one repo, merge back as a git branch,
   layer cleanup on drop, and forking a workspace mid-task;
+- **hardening (8 tests):** the private root hides host files and other
+  sandboxes, `HostFs` keeps the host view, Unix sockets work only where no
+  host socket is reachable, the allow-list default and the per-runtime
+  profiles, and an owner that forks without exec and is SIGKILLed still
+  takes the sandbox down;
 - **compile-fail (6 doc tests)** for the rules the compiler enforces;
 - **C and Zig smoke tests.**
 
-Next: a private rootfs, an allow-list seccomp profile per runtime,
-rootless mode, lending an isolate through a revocable stdio proxy, and an
-explicit `fork()` that copies a running sandbox (pbas's `Clone`).
+The hardening costs about 4.5 ms per `Sandbox::new` and 0.8 ms on the first
+`run` ([bench/RESULTS.md](bench/RESULTS.md#hardening-delta-agenthardening-2026-12-03)).
+
+Next: rootless mode, a template mount namespace in the zygote to win back
+the rootfs cost, lending an isolate through a revocable stdio proxy, and
+an explicit `fork()` that copies a running sandbox (pbas's `Clone`).
 
 ## License
 

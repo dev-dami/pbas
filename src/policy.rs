@@ -51,10 +51,12 @@ pub trait FsMode: sealed::Sealed + 'static {
     const PRIVATE_ROOT: bool;
 }
 
-/// Landlock: the host filesystem is read and execute only; writes go to the
-/// sandbox's own workdir (and `/dev/null`).
+/// A private root filesystem (the host's `/usr`, `/bin`, `/lib*` and a few
+/// `/etc` files, read-only; nothing else of the host) and Landlock: writes
+/// go to the sandbox's own workdir, `/tmp` and `/dev/shm` (and `/dev/null`).
 pub enum WorkdirOnly {}
-/// No Landlock ruleset. File access is limited by the sandbox uid alone.
+/// The host's filesystem, no Landlock ruleset. File access is limited by the
+/// sandbox uid alone.
 pub enum HostFs {}
 
 impl sealed::Sealed for WorkdirOnly {}
@@ -179,8 +181,9 @@ impl Spec {
 pub trait Offline: Policy<Net = NoNet> {}
 impl<P: Policy<Net = NoNet>> Offline for P {}
 
-/// The sandbox can't change the host filesystem: Landlock limits writes to
-/// its workdir.
+/// The sandbox can't change the host filesystem and sees only a minimal,
+/// read-only view of it: a private root, and Landlock limits writes to its
+/// workdir and its own `/tmp`.
 ///
 /// Holds exactly for policies with `Fs = WorkdirOnly`.
 pub trait ReadOnlyHost: Policy<Fs = WorkdirOnly> {}
